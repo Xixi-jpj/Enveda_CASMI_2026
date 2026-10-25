@@ -192,3 +192,97 @@ def count_matched_peaks(
             matched_count += 1
 
     return matched_count, total_count
+
+
+def search_enveda_spectra(
+    df_enveda: pd.DataFrame,
+    ms2_mzs: ArrayLike,
+    ms2_normalized_intensities: ArrayLike,
+    precursor_mz: float,
+    adduct: str,
+    base_peak_intensity: float = 0,
+    collision_energy_ev: float = 0,
+) -> pd.DataFrame:
+    """Search the Enveda spectral library by matched query peaks.
+
+    Filter reference spectra by exact adduct equality and a precursor
+    m/z difference strictly less than 1. Select spaced query peaks,
+    count their matches in each candidate, and rank the candidates
+    by descending match count.
+
+    Parameters
+    ----------
+    df_enveda : pandas.DataFrame
+        Reference spectral library. Must contain the columns
+        'adduct', 'precursor_mz', and 'ms2_mzs'.
+    ms2_mzs : array-like
+        One-dimensional array of query fragment m/z values.
+    ms2_normalized_intensities : array-like
+        One-dimensional array of normalized query intensities in [0, 1],
+        paired with ms2_mzs and having the same length. For nonempty
+        input, the maximum intensity is assumed to be 1.
+    precursor_mz : float
+        Query precursor m/z. Candidates must fall within the open
+        interval (precursor_mz - 1, precursor_mz + 1).
+    adduct : str
+        Query adduct. Candidates must have exactly the same adduct.
+    base_peak_intensity : float, default=0
+        Currently unused; does not affect filtering or ranking.
+    collision_energy_ev : float, default=0
+        Currently unused; does not affect filtering or ranking.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Candidate spectra with their original columns and two
+        additional columns:
+
+        - 'match_count': number of selected query peaks matched.
+        - 'total_count': total number of selected query peaks.
+
+        Rows are sorted by descending match_count. Equal scores retain
+        their original row order, and original index labels are
+        preserved. If no candidates pass the filters, the result is
+        empty but still includes both count columns.
+
+    Notes
+    -----
+    Peak selection and matching use the default parameters of
+    select_spaced_peaks and count_matched_peaks, respectively.
+    Candidates are retained even if some or all query peaks fail
+    to match. The input DataFrame is not modified.
+    """
+    adduct_mask = df_enveda["adduct"] == adduct
+    precursor_mask = (
+        (df_enveda["precursor_mz"] > precursor_mz - 1)
+        & (df_enveda["precursor_mz"] < precursor_mz + 1)
+    )
+
+    candidate_spectra = df_enveda.loc[
+        adduct_mask & precursor_mask
+    ].copy()
+
+    query_mzs, _ = select_spaced_peaks(
+        ms2_mzs,
+        ms2_normalized_intensities,
+    )
+
+    match_counts = []
+    total_counts = []
+
+    for reference_mzs in candidate_spectra["ms2_mzs"]:
+        matched_count, total_count = count_matched_peaks(
+            query_mzs,
+            reference_mzs,
+        )
+        match_counts.append(matched_count)
+        total_counts.append(total_count)
+
+    candidate_spectra["match_count"] = match_counts
+    candidate_spectra["total_count"] = total_counts
+
+    return candidate_spectra.sort_values(
+        by="match_count",
+        ascending=False,
+        kind="stable",
+    )

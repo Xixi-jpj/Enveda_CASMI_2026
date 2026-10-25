@@ -1,6 +1,7 @@
 .venv/
-*.code-workspace
-/Data/
 __pycache__/
-/.vscode/
 .ipynb_checkpoints/
+/Data/
+/.vscode/
+*.code-workspace
+Scripts/past_version.py

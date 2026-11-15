@@ -5,3 +5,4 @@ __pycache__/
 /.vscode/
 *.code-workspace
 Scripts/past_version.py
+/tests/

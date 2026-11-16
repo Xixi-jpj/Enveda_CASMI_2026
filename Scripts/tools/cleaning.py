@@ -2,6 +2,10 @@ import pandas as pd
 import numpy as np
 
 from numbers import Integral, Real
+from tqdm.auto import tqdm
+from rdkit import Chem, rdBase
+from rdkit.Chem import rdFingerprintGenerator
+from rdkit.Chem.MolStandardize import rdMolStandardize
 
 
 def clean_enveda_pluskal_data(
@@ -421,3 +425,685 @@ def group_spectra_by_structure(df_spectra: pd.DataFrame) -> pd.DataFrame:
     grouped["precursor_mz_range_ppm"] = (mz_range / mz_max) / relative_midpoint * 1e6
 
     return grouped
+
+
+def canonicalize_smiles(df_spectra: pd.DataFrame) -> pd.DataFrame:
+    """Canonicalize SMILES by tautomer while retaining spectrum indices.
+
+    Process each distinct input SMILES once. Enumerate its tautomers,
+    select the canonical tautomer, remove stereochemistry, and generate
+    canonical SMILES and the first block of its InChIKey. Incomplete
+    enumeration is reported for review without emitting a canonical
+    structure. Requires RDKit 2026.03.3.
+
+    Parameters
+    ----------
+    df_spectra : pandas.DataFrame
+        One spectrum per row. Requires 'normalized_smiles', containing
+        hashable scalar values, normally nonempty SMILES strings.
+        Missing values, non-string scalars, and invalid SMILES are
+        retained as failed groups. Spectrum identifiers are taken
+        from the input index, not row positions. Other columns are
+        ignored.
+
+    Returns
+    -------
+    canonicalized : pandas.DataFrame
+        One row per distinct original 'normalized_smiles' value, with
+        columns in this order:
+
+        * 'normalized_smiles': the original grouping value. Missing
+          values are combined into one missing-value group.
+        * 'indices': a list of original input index labels.
+        * 'canonicalized_smiles': canonical tautomer SMILES with
+          stereochemistry removed; missing unless status is 'ok'.
+        * 'canonicalized_inchikey14': the first 14-character InChIKey
+          block of that structure; missing unless status is 'ok'.
+        * 'status': 'ok' on success, 'failed' on an input or processing
+          error, or 'needs_review' when enumeration is incomplete.
+        * 'stage': the stage at which processing failed or stopped;
+          None on success. Stages are 'input', 'parse',
+          'tautomer_enumeration', 'canonical_selection', 'remove_stereo',
+          'smiles_output', and 'inchikey_output'.
+        * 'tautomer_status': RDKit's enumeration status as a string,
+          or missing if enumeration did not return a result.
+        * 'num_tautomers': the number of enumerated tautomers, including
+          partial results. Uses nullable Int64; missing if unavailable.
+        * 'error': the exception type and message for failed groups,
+          an explanation for incomplete enumeration, or None on success.
+
+        Groups follow their first appearance in the input. Index lists
+        preserve input row order and duplicate labels; MultiIndex labels
+        are stored as tuples. Unused categorical levels are ignored.
+        The result has a new RangeIndex. Empty input returns the same
+        nine columns with zero rows.
+
+    Raises
+    ------
+    KeyError
+        If 'normalized_smiles' is missing.
+    RuntimeError
+        If the installed RDKit version is not 2026.03.3.
+    TypeError
+        If input values are unhashable and cannot be grouped.
+
+    Notes
+    -----
+    Uses RDKit's default tautomer rules and enumeration limits, with
+    stereo reassignment disabled during enumeration. Stereochemistry
+    is removed after canonical tautomer selection. Isomeric SMILES
+    preserves any remaining isotope labels; the default enumeration
+    rules can remove isotopic hydrogens at tautomeric centers. No
+    explicit salt stripping, largest-fragment selection, or charge
+    neutralization is performed.
+
+    Grouping uses the original values without trimming whitespace or
+    canonicalizing them first. Different input strings that produce
+    the same canonical structure remain separate output rows.
+    ValueError and RuntimeError during per-group processing are recorded;
+    grouping errors and other unexpected exceptions propagate.
+    RDKit log messages are temporarily suppressed during processing,
+    and tqdm displays progress over input groups. The input is not
+    modified, and no spectrum rows are dropped from the index lists.
+    """
+    # Validate the required column and pinned RDKit version.
+    if "normalized_smiles" not in df_spectra.columns:
+        raise KeyError("Missing required columns: ['normalized_smiles']")
+
+    if rdBase.rdkitVersion != "2026.03.3":
+        raise RuntimeError(
+            "RDKit 2026.03.3 is required; "
+            f"found {rdBase.rdkitVersion}."
+        )
+
+    # Group raw SMILES while preserving index labels without type inference.
+    working = df_spectra[["normalized_smiles"]].reset_index(drop=True).copy()
+    working["row_index"] = pd.Series(df_spectra.index.tolist(), dtype=object)
+    grouped = working.groupby(
+        "normalized_smiles",
+        as_index=False,
+        sort=False,
+        dropna=False,
+        observed=True,
+    ).agg(indices=("row_index", list))
+
+    # Inspect enumeration status before selecting a canonical tautomer.
+    enumerator = rdMolStandardize.TautomerEnumerator()
+    enumerator.SetReassignStereo(False)
+    completed_status = rdMolStandardize.TautomerEnumeratorStatus.Completed
+
+    empty_record = {
+        "canonicalized_smiles": None,
+        "canonicalized_inchikey14": None,
+        "status": "failed",
+        "stage": None,
+        "tautomer_status": None,
+        "num_tautomers": None,
+        "error": None,
+    }
+
+    records = []
+
+    # Suppress RDKit messages only within this block, keeping progress readable.
+    with rdBase.BlockLogs():
+        for smiles in tqdm(
+            grouped["normalized_smiles"],
+            total=len(grouped),
+            desc="Canonicalizing SMILES",
+            unit="mol",
+        ):
+            record = empty_record.copy()
+            stage = "input"
+
+            try:
+                # Validate each raw grouping value before parsing it.
+                if not isinstance(smiles, str):
+                    raise ValueError("SMILES is missing or is not a string.")
+
+                if not smiles.strip():
+                    raise ValueError("SMILES is empty or contains only whitespace.")
+
+                # Parse and sanitize the molecule with RDKit's defaults.
+                stage = "parse"
+                mol = Chem.MolFromSmiles(smiles)
+
+                if mol is None:
+                    raise ValueError("MolFromSmiles returned None.")
+
+                if mol.GetNumAtoms() == 0:
+                    raise ValueError("The molecule contains no atoms.")
+
+                # Keep partial enumeration metadata for records needing review.
+                stage = "tautomer_enumeration"
+                enumeration = enumerator.Enumerate(mol)
+
+                record["tautomer_status"] = str(enumeration.status)
+                record["num_tautomers"] = len(enumeration)
+
+                if enumeration.status != completed_status:
+                    # An unfinished search does not imply an invalid molecule.
+                    record["status"] = "needs_review"
+                    record["error"] = (
+                        "Tautomer enumeration did not complete: "
+                        f"{enumeration.status}."
+                    )
+
+                else:
+                    if len(enumeration) == 0:
+                        raise ValueError("Tautomer enumeration returned no molecules.")
+
+                    # Select a canonical tautomer only after complete enumeration.
+                    stage = "canonical_selection"
+                    mol = enumerator.PickCanonical(enumeration)
+
+                    if mol is None or mol.GetNumAtoms() == 0:
+                        raise ValueError("No valid canonical tautomer was selected.")
+
+                    # Remove stereochemistry from the selected tautomer.
+                    stage = "remove_stereo"
+                    Chem.RemoveStereochemistry(mol)
+
+                    stage = "smiles_output"
+                    canonical_smiles = Chem.MolToSmiles(
+                        mol,
+                        canonical=True,
+                        isomericSmiles=True,
+                    )
+
+                    if not canonical_smiles:
+                        raise ValueError("Canonical SMILES is empty.")
+
+                    stage = "inchikey_output"
+                    inchikey = Chem.MolToInchiKey(mol)
+
+                    if not inchikey:
+                        raise ValueError("InChIKey generation failed.")
+
+                    key14 = inchikey.split("-")[0]
+
+                    if len(key14) != 14:
+                        raise ValueError(
+                            f"Invalid first InChIKey block: {inchikey}"
+                        )
+
+                    # Publish canonical outputs together only after full success.
+                    record.update(
+                        canonicalized_smiles=canonical_smiles,
+                        canonicalized_inchikey14=key14,
+                        status="ok",
+                    )
+
+            except (ValueError, RuntimeError) as exc:
+                record["status"] = "failed"
+                record["error"] = f"{type(exc).__name__}: {exc}"
+
+            if record["status"] != "ok":
+                record["stage"] = stage
+
+            # Append exactly one record per original SMILES group.
+            records.append(record)
+
+    # Preserve the complete output schema even when the input is empty.
+    report = pd.DataFrame(records, columns=list(empty_record))
+    report["num_tautomers"] = report["num_tautomers"].astype("Int64")
+
+    return pd.concat([grouped, report], axis=1)
+
+
+def build_structure_fingerprints(
+    df_index: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Build Morgan fingerprints and combine matching structure records.
+
+    Compute one binary fingerprint per distinct canonical SMILES using
+    radius 2, 2048 bits, no chirality, and no count simulation. Combine
+    successful records only when both their supplied structure keys
+    and all fingerprint bits match exactly.
+
+    Parameters
+    ----------
+    df_index : pandas.DataFrame
+        Structure records, normally returned by canonicalize_smiles.
+        Requires 'canonicalized_inchikey14', 'canonicalized_smiles', and
+        'indices'. Structure keys must be hashable, normally strings;
+        SMILES values must be hashable scalars, normally nonempty
+        strings. Each 'indices' value must be an ordered sequence of
+        spectrum index labels, such as a list, tuple, or 1-D array.
+        Wrap scalar labels, including strings, in a sequence.
+        Duplicate labels and empty sequences are retained.
+
+        If 'status' is present, only rows equal to 'ok' are processed.
+        All selected rows must have nonmissing structure keys and
+        SMILES values. The input DataFrame's own index is not used as
+        a spectrum identifier.
+
+    Returns
+    -------
+    df_fingerprints : pandas.DataFrame
+        One row per distinct (structure key, fingerprint) pair, with
+        columns in this order:
+
+        * 'fingerprint': a 1-D numpy.ndarray of 2048 binary uint8 values.
+        * 'canonicalized_inchikey14': the supplied structure key.
+        * 'canonicalized_smiles_list': distinct successful SMILES in
+          their first-appearance order within this group.
+        * 'indices': input index-label sequences concatenated in source
+          row order, preserving their internal order and duplicates.
+
+        Groups follow their first appearance among successful input
+        rows. A structure key alone need not be unique in this table.
+    df_issues : pandas.DataFrame
+        One row per selected input record whose fingerprint generation
+        failed, in source row order. Columns are
+        'canonicalized_inchikey14', 'canonicalized_smiles_list' (a
+        one-element list), 'indices', and 'error'. The error records
+        the exception type and message. Repeated failures are not
+        merged. Rows excluded by the input 'status' filter do not
+        appear in either output.
+
+        Both tables have a new RangeIndex and retain their complete
+        column schemas when empty.
+
+    Raises
+    ------
+    KeyError
+        If a required column is missing.
+    ValueError
+        If a selected row has a missing canonical SMILES or structure key.
+    TypeError
+        If keys or SMILES are unhashable, or an index-label sequence
+        cannot be iterated.
+
+    Notes
+    -----
+    Supplied SMILES are parsed and sanitized by RDKit but are not
+    canonicalized by tautomer again. Structure keys are neither
+    recomputed nor checked against their SMILES. This function does
+    not enforce an RDKit version; use a consistent version when
+    building training labels and candidate fingerprints.
+
+    Successful fingerprints and ValueError/RuntimeError failures are
+    cached per distinct SMILES for this call. Those failures become
+    issue rows; setup errors and other unexpected exceptions propagate.
+    RDKit logs are temporarily suppressed while generating fingerprints,
+    and tqdm reports progress. Packed bits are used only for exact
+    grouping; the returned fingerprints remain unpacked uint8 arrays.
+
+    The input is not modified. Concatenated index lists do not restore
+    the original spectrum order across previously grouped records.
+    Identical fingerprints alone do not establish structural identity,
+    so records with different supplied keys always remain separate.
+    """
+    key_col = "canonicalized_inchikey14"
+    smiles_col = "canonicalized_smiles"
+
+    # Validate columns before selecting successful canonicalization records.
+    required_columns = [key_col, smiles_col, "indices"]
+    missing = [name for name in required_columns if name not in df_index.columns]
+    if missing:
+        raise KeyError(f"Missing required columns: {missing}")
+
+    if "status" in df_index.columns:
+        source = df_index.loc[
+            df_index["status"] == "ok",
+            required_columns,
+        ].copy()
+    else:
+        source = df_index[required_columns].copy()
+
+    if source[[key_col, smiles_col]].isna().any().any():
+        raise ValueError("Selected records contain missing canonical SMILES or keys.")
+
+    # Keep the fingerprint specification fixed across all selected records.
+    fp_generator = rdFingerprintGenerator.GetMorganGenerator(
+        radius=2,
+        fpSize=2048,
+        includeChirality=False,
+        countSimulation=False,
+    )
+
+    # Cache both successes and failures for each distinct SMILES.
+    fp_cache = {}
+    fp_errors = {}
+
+    unique_smiles = source[smiles_col].drop_duplicates()
+
+    # Suppress RDKit messages only while generating fingerprints.
+    with rdBase.BlockLogs():
+        for smiles in tqdm(
+            unique_smiles,
+            total=len(unique_smiles),
+            desc="Generating fingerprints",
+            unit="mol",
+        ):
+            try:
+                if not isinstance(smiles, str) or not smiles.strip():
+                    raise ValueError("Canonical SMILES must be a nonempty string.")
+
+                mol = Chem.MolFromSmiles(smiles)
+
+                if mol is None or mol.GetNumAtoms() == 0:
+                    raise ValueError("Canonical SMILES could not be parsed as a molecule.")
+
+                fp_cache[smiles] = fp_generator.GetFingerprintAsNumPy(mol).astype(
+                    np.uint8, copy=False
+                )
+
+            except (ValueError, RuntimeError) as exc:
+                fp_errors[smiles] = f"{type(exc).__name__}: {exc}"
+
+    # Group only records sharing both the supplied key and every fingerprint bit.
+    fingerprint_groups = {}
+    issue_records = []
+
+    for row in tqdm(
+        source.itertuples(index=False),
+        total=len(source),
+        desc="Grouping fingerprints",
+        unit="record",
+    ):
+        key = row.canonicalized_inchikey14
+        smiles = row.canonicalized_smiles
+        indices = list(row.indices)
+
+        # Report each failed source record without dropping its spectrum indices.
+        if smiles in fp_errors:
+            issue_records.append(
+                {
+                    "canonicalized_inchikey14": key,
+                    "canonicalized_smiles_list": [smiles],
+                    "indices": indices,
+                    "error": fp_errors[smiles],
+                }
+            )
+            continue
+
+        fp = fp_cache[smiles]
+
+        # Packing the fixed-length bit vector preserves exact equality.
+        merge_key = (key, np.packbits(fp).tobytes())
+
+        if merge_key not in fingerprint_groups:
+            fingerprint_groups[merge_key] = {
+                "fingerprint": fp.copy(),
+                "canonicalized_inchikey14": key,
+                "canonicalized_smiles_list": [],
+                "indices": [],
+            }
+
+        merged = fingerprint_groups[merge_key]
+
+        merged["canonicalized_smiles_list"].append(smiles)
+
+        # Concatenate each source list without sorting or deduplicating labels.
+        merged["indices"].extend(indices)
+
+    # Deduplicate SMILES within each group, preserving first appearance.
+    for record in fingerprint_groups.values():
+        record["canonicalized_smiles_list"] = list(
+            dict.fromkeys(record["canonicalized_smiles_list"])
+        )
+
+    # Keep complete output schemas when no records succeed or fail.
+    df_fingerprints = pd.DataFrame(
+        list(fingerprint_groups.values()),
+        columns=[
+            "fingerprint",
+            "canonicalized_inchikey14",
+            "canonicalized_smiles_list",
+            "indices",
+        ],
+    )
+
+    df_issues = pd.DataFrame(
+        issue_records,
+        columns=[
+            "canonicalized_inchikey14",
+            "canonicalized_smiles_list",
+            "indices",
+            "error",
+        ],
+    )
+
+    return df_fingerprints, df_issues
+
+
+def merge_fingerprints(
+    df_clean: pd.DataFrame,
+    df_fingerprint: pd.DataFrame,
+) -> pd.DataFrame:
+    """Attach fingerprint labels to spectra by their original index labels.
+
+    Parameters
+    ----------
+    df_clean : pandas.DataFrame
+        One spectrum per row, with a unique index. Supports ordinary
+        Index and MultiIndex labels, including explicitly supplied
+        missing labels. No particular spectrum columns are required.
+    df_fingerprint : pandas.DataFrame
+        Label records, normally returned by build_structure_fingerprints.
+        Requires 'indices', 'fingerprint', 'canonicalized_inchikey14',
+        and 'canonicalized_smiles_list'. Each 'indices' value must be
+        a list, tuple, or 1-D array of full spectrum index labels,
+        even for a single string label. MultiIndex labels must be
+        tuples. Empty sequences are ignored; a sequence containing
+        None or NaN still supplies an actual index label.
+
+        Each spectrum label may occur at most once across all sequences,
+        including labels absent from df_clean. The label table's own
+        index is ignored. Extra columns are not copied.
+
+    Returns
+    -------
+    df_merged : pandas.DataFrame
+        A new table retaining all spectrum rows, their order, and the
+        original index and names. The columns 'fingerprint',
+        'canonicalized_inchikey14', and 'canonicalized_smiles_list' are
+        appended in that order, replacing any existing columns of the
+        same names. Other spectrum columns are preserved.
+
+        Unmatched spectra have missing label values. Label records
+        referring only to spectra absent from df_clean add no rows.
+        Empty inputs still produce the complete set of label columns.
+
+    Raises
+    ------
+    KeyError
+        If a required label-table column is missing.
+    pandas.errors.MergeError
+        If the spectrum index is not unique, or an index label occurs
+        more than once in the expanded label mapping.
+    TypeError
+        If an index-label sequence has no length, or its labels are
+        unhashable and cannot be aligned.
+
+    Notes
+    -----
+    Alignment uses complete index labels, not row positions or
+    MultiIndex level names. No fingerprint generation or validation
+    is performed here. Neither input table is modified in place, but
+    the nested fingerprint arrays and SMILES lists are not deep-copied
+    and may be shared between inputs and output rows.
+    """
+    label_columns = [
+        "fingerprint",
+        "canonicalized_inchikey14",
+        "canonicalized_smiles_list",
+    ]
+
+    required_columns = ["indices", *label_columns]
+    missing = [
+        name for name in required_columns if name not in df_fingerprint.columns
+    ]
+    if missing:
+        raise KeyError(f"Missing required columns: {missing}")
+
+    if not df_clean.index.is_unique:
+        raise pd.errors.MergeError("df_clean must have a unique spectrum index.")
+
+    # Empty sequences must not become the artificial NaN rows made by explode.
+    has_indices = df_fingerprint["indices"].map(len).gt(0)
+    label_mapping = (
+        df_fingerprint.loc[has_indices, required_columns]
+        .explode("indices")
+        .set_index("indices")
+    )
+
+    if not label_mapping.index.is_unique:
+        raise pd.errors.MergeError(
+            "Each spectrum index may occur only once in fingerprint indices."
+        )
+
+    # Treat MultiIndex tuples as full labels rather than joining by level names.
+    target_index = pd.Index(
+        df_clean.index.tolist(), dtype=object, tupleize_cols=False
+    )
+    aligned = label_mapping.reindex(target_index)
+
+    # Assign by position after alignment to preserve the original spectrum index.
+    df_merged = df_clean.drop(columns=label_columns, errors="ignore")
+    for column in label_columns:
+        df_merged[column] = aligned[column].to_numpy(dtype=object)
+
+    return df_merged
+
+
+def split_by_structure(
+    df_merge: pd.DataFrame,
+    test_size: float = 0.05,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Split labeled spectra into training and local test sets by structure.
+
+    Keep all usable spectra with the same 'canonicalized_inchikey14'
+    in one partition, regardless of their library, adduct, collision
+    energy, or fingerprint differences. Sample test structures from
+    sorted unique keys using a local NumPy generator with seed 42.
+
+    Parameters
+    ----------
+    df_merge : pandas.DataFrame
+        One spectrum per row, normally returned by merge_fingerprints.
+        Requires 'canonicalized_inchikey14' and 'fingerprint'. Structure
+        keys are expected to be strings. A row is usable when neither
+        of these two cells is missing; other columns do not affect
+        eligibility. Missing-label rows are excluded from both sets,
+        even when other rows of the same structure are usable.
+    test_size : float, default 0.05
+        Requested fraction of distinct usable structures assigned to
+        the local test set, not the fraction of spectra. Must be a
+        finite real number strictly between 0 and 1; booleans are
+        rejected. The test structure count is
+        ceil(number_of_usable_structures * test_size). At least one
+        structure must remain in each partition.
+
+    Returns
+    -------
+    df_train : pandas.DataFrame
+        Usable spectra assigned to training. Preserves all original
+        columns, index labels and names, and relative input row order.
+    df_test : pandas.DataFrame
+        Usable spectra assigned to the local test set, with the same
+        preservation rules. No structure key occurs in both sets.
+    df_split : pandas.DataFrame
+        One row per distinct usable structure, sorted by key, with a
+        new RangeIndex and columns 'canonicalized_inchikey14' and
+        'split'. The latter contains 'train' or 'test'. Structures
+        with no usable spectra do not appear in this mapping.
+
+    Raises
+    ------
+    TypeError
+        If test_size is not a real number or is a boolean, or structure
+        keys cannot be deduplicated and sorted.
+    ValueError
+        If test_size is nonfinite or outside (0, 1), fewer than two
+        usable structures remain, or rounding the test count leaves
+        no training structures. Empty input also raises this error.
+    KeyError
+        If a required column is missing.
+
+    Notes
+    -----
+    Only cell-level missingness is checked. This function does not
+    validate key format, fingerprint length, binary values, or missing
+    elements inside an array. It does not stratify by library, adduct,
+    or other metadata. Rounding and unequal spectrum counts per
+    structure mean the resulting spectrum fraction can differ from
+    test_size.
+
+    For the same usable key set, test_size, and NumPy environment,
+    structure assignments are reproducible even if input rows are
+    reordered. Changing the key set can change existing assignments;
+    save df_split to reuse a particular partition. The local generator
+    does not change NumPy's global random state.
+
+    Prints the excluded spectrum count and the structure/spectrum
+    counts of both partitions. The input is not modified. Duplicate
+    index labels and MultiIndex labels are preserved, so index labels
+    need not be disjoint across the outputs; structure keys are.
+    Nested objects, such as fingerprint arrays, are not deep-copied.
+    """
+    key_col = "canonicalized_inchikey14"
+
+    # Validate the structure fraction and required columns.
+    if isinstance(test_size, bool) or not isinstance(test_size, Real):
+        raise TypeError("test_size must be a real number, not a boolean.")
+    if not np.isfinite(test_size) or not 0 < test_size < 1:
+        raise ValueError("test_size must be finite and strictly between 0 and 1.")
+
+    required_columns = [key_col, "fingerprint"]
+    missing = [name for name in required_columns if name not in df_merge.columns]
+    if missing:
+        raise KeyError(f"Missing required columns: {missing}")
+
+    # Exclude only rows missing a structure key or fingerprint cell.
+    usable = df_merge[required_columns].notna().all(axis=1)
+    df_valid = df_merge.loc[usable]
+
+    n_excluded = int((~usable).sum())
+
+    # Sort unique keys so row order does not affect the sampled structures.
+    structure_keys = np.array(sorted(df_valid[key_col].unique()))
+
+    n_structures = len(structure_keys)
+
+    if n_structures < 2:
+        raise ValueError("At least two distinct structures with labels are required.")
+
+    # Round up the test count, requiring a nonempty training partition.
+    n_test = int(np.ceil(n_structures * test_size))
+
+    if n_test >= n_structures:
+        raise ValueError("test_size leaves no training structures after rounding.")
+
+    # Use a local generator without altering NumPy's global random state.
+    rng = np.random.default_rng(42)
+    test_keys = rng.permutation(structure_keys)[:n_test]
+
+    # Boolean selection preserves row order and original index labels.
+    is_test = df_valid[key_col].isin(test_keys)
+
+    df_train = df_valid.loc[~is_test].copy()
+    df_test = df_valid.loc[is_test].copy()
+
+    # Record every usable structure's assignment for saving and reuse.
+    df_split = pd.DataFrame({key_col: structure_keys})
+    df_split["split"] = np.where(
+        df_split[key_col].isin(test_keys),
+        "test",
+        "train",
+    )
+
+    print(
+        "Excluded spectra with missing structure keys or fingerprints: "
+        f"{n_excluded:,}."
+    )
+    print(
+        f"Training set: {n_structures - n_test:,} structures, "
+        f"{len(df_train):,} spectra."
+    )
+    print(
+        f"Local test set: {n_test:,} structures, {len(df_test):,} spectra."
+    )
+
+    return df_train, df_test, df_split

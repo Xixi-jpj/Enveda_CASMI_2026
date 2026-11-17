@@ -1,7 +1,9 @@
 import pandas as pd
 import numpy as np
 
+from collections.abc import Iterator, Sequence
 from numbers import Integral, Real
+from pathlib import Path
 from tqdm.auto import tqdm
 from rdkit import Chem, rdBase
 from rdkit.Chem import rdFingerprintGenerator
@@ -1107,3 +1109,500 @@ def split_by_structure(
     )
 
     return df_train, df_test, df_split
+
+
+_SPECTRUM_INPUT_COLUMNS = (
+    "ms2_mzs", "ms2_normalized_intensities", "precursor_mz",
+    "adduct", "ionization_mode", "collision_energy_ev",
+)
+
+
+def _feature_bin_count(bin_width: float, max_mz: float) -> int:
+    """Validate the m/z grid used by both fitting and transformation."""
+    for name, value in (("bin_width", bin_width), ("max_mz", max_mz)):
+        if isinstance(value, bool) or not isinstance(value, Real):
+            raise TypeError(f"{name} must be a real number.")
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} must be finite and positive.")
+
+    width, upper = float(bin_width), float(max_mz)
+    if width < 1e-12:
+        raise ValueError("bin_width is too small for 12-decimal bin boundaries.")
+    ratio = upper / width
+    if not np.isfinite(ratio):
+        raise ValueError("The requested number of bins is not finite.")
+    count = round(ratio)
+    # Bound the tolerance relative to the bin width for very small grids.
+    if count < 1 or abs(count * width - upper) > min(1e-9, width * 1e-8):
+        raise ValueError("max_mz must be an integer multiple of bin_width.")
+    return count
+
+
+def _validate_spectrum_metadata_config(config: dict) -> dict:
+    """Validate the fitted metadata vocabulary and scales and return the adduct map."""
+    if not isinstance(config, dict):
+        raise TypeError("config must be a dictionary returned by fit_feature_config.")
+    adduct_map = config["adduct_to_id"]
+    if not isinstance(adduct_map, dict):
+        raise ValueError("adduct_to_id must be a dictionary.")
+    if any(
+        not isinstance(name, str) or not name or name != name.strip()
+        for name in adduct_map
+    ):
+        raise ValueError("Adduct labels must be nonempty, whitespace-trimmed strings.")
+    ids = list(adduct_map.values())
+    if (
+        any(isinstance(i, bool) or not isinstance(i, Integral) for i in ids)
+        or sorted(ids) != list(range(1, len(ids) + 1))
+    ):
+        raise ValueError("Adduct IDs must be consecutive integers starting at 1.")
+
+    for name in ("precursor_scale", "energy_scale", "energy_count_scale"):
+        value = config[name]
+        if (
+            isinstance(value, bool) or not isinstance(value, Real)
+            or not np.isfinite(value) or value <= 0
+        ):
+            raise ValueError(f"{name} must be a finite positive real number.")
+    return adduct_map
+
+
+def _read_spectrum_peaks(mzs, intensities, precursor_mz) -> tuple[np.ndarray, np.ndarray, float]:
+    """Read and validate a paired fragment spectrum and its precursor m/z."""
+    mz = np.asarray(mzs, dtype=np.float64)
+    intensity = np.asarray(intensities, dtype=np.float64)
+    precursor = float(precursor_mz)
+
+    if mz.ndim != 1 or intensity.shape != mz.shape or not mz.size:
+        raise ValueError("Peak arrays must be nonempty, 1-D, and equally long.")
+    if not np.isfinite(mz).all() or (mz <= 0).any():
+        raise ValueError("Fragment m/z values must be finite and positive.")
+    if (
+        not np.isfinite(intensity).all()
+        or (intensity < 0).any()
+        or (intensity > 1 + 1e-6).any()
+    ):
+        raise ValueError("Normalized intensities must be finite and in [0, 1].")
+    if not np.isfinite(precursor) or precursor <= 0:
+        raise ValueError("precursor_mz must be finite and positive.")
+    return mz, intensity, precursor
+
+
+def _encode_spectrum_metadata(
+    out: np.ndarray, precursor: float, adduct, ion_mode, raw_energy, config: dict
+) -> None:
+    """Write scaled precursor, adduct, ion mode, and eV features to a zeroed row."""
+    adduct_map = config["adduct_to_id"]
+    mode_start = 1 + len(adduct_map) + 1
+    adduct_name = "" if pd.isna(adduct) else str(adduct).strip()
+    mode_name = "" if pd.isna(ion_mode) else str(ion_mode).strip().lower()
+    out[0] = precursor / config["precursor_scale"]
+    out[1 + adduct_map.get(adduct_name, 0)] = 1
+    out[mode_start + {"positive": 1, "negative": 2}.get(mode_name, 0)] = 1
+
+    if pd.api.types.is_scalar(raw_energy) and pd.isna(raw_energy):
+        energy = np.empty(0, dtype=np.float64)
+    else:
+        energy = np.asarray(raw_energy, dtype=np.float64)
+    if energy.ndim != 1 or not np.isfinite(energy).all() or (energy < 0).any():
+        raise ValueError("Energy must be a finite nonnegative 1-D sequence in eV.")
+    if energy.size:
+        out[-5:] = (
+            energy.mean() / config["energy_scale"],
+            energy.min() / config["energy_scale"],
+            energy.max() / config["energy_scale"],
+            energy.size / config["energy_count_scale"],
+            0,
+        )
+    else:
+        out[-1] = 1
+
+
+def fit_feature_config(
+    df_train: pd.DataFrame,
+    bin_width: float = 0.2,
+    max_mz: float = 2000.0,
+) -> dict:
+    """Configure spectrum features and build the adduct vocabulary from training rows.
+
+    Parameters
+    ----------
+    df_train : pandas.DataFrame
+        Nonempty training table with an 'adduct' column of scalar labels.
+        Nonmissing labels are converted to text and stripped of surrounding
+        whitespace. Only distinct nonempty labels enter the vocabulary.
+    bin_width : float, default 0.2
+        Width in m/z units of both the fragment and difference bins.
+        The minimum width is 1e-12, the resolution of the rounded edges.
+    max_mz : float, default 2000.0
+        Exclusive upper bound of both channels. Must be a positive integer
+        multiple of bin_width (within floating-point tolerance).
+
+    Returns
+    -------
+    config : dict
+        JSON-serializable settings for transform_spectra_batch. 'bin_width',
+        'max_mz', and 'n_bins' define each channel. 'adduct_to_id' maps
+        sorted, case-sensitive training labels to IDs starting at 1.
+        ID 0 is reserved for missing or unseen labels, including when the
+        entire training column is missing. 'precursor_scale', 'energy_scale',
+        and 'energy_count_scale' default to 2000, 100, and 10 respectively.
+        'input_dim' equals 2 * n_bins + len(adduct_to_id) + 10.
+
+    Raises
+    ------
+    KeyError
+        If 'adduct' is missing.
+    TypeError
+        If bin_width or max_mz is not a real number or is a boolean.
+    ValueError
+        If the training table is empty or the requested grid is invalid.
+
+    Notes
+    -----
+    Only the adduct vocabulary is learned from the data. Scaling constants
+    are fixed, including when max_mz changes. Save the returned configuration
+    with the model and reuse it for validation, local testing, and inference.
+    """
+    if "adduct" not in df_train:
+        raise KeyError("Missing required columns: ['adduct']")
+    if df_train.empty:
+        raise ValueError("Cannot fit feature configuration on an empty training table.")
+
+    n_bins = _feature_bin_count(bin_width, max_mz)
+    labels = df_train["adduct"].dropna().astype(str).str.strip()
+    names = sorted(set(labels) - {""})
+    adduct_to_id = {name: i for i, name in enumerate(names, start=1)}
+
+    return {
+        "bin_width": float(bin_width),
+        "max_mz": float(max_mz),
+        "n_bins": n_bins,
+        "adduct_to_id": adduct_to_id,
+        "precursor_scale": 2000.0,
+        "energy_scale": 100.0,
+        "energy_count_scale": 10.0,
+        "input_dim": 2 * n_bins + len(adduct_to_id) + 10,
+    }
+
+
+def transform_spectra_batch(df_batch: pd.DataFrame, config: dict) -> np.ndarray:
+    """Encode a batch of MS/MS spectra using a fitted feature configuration.
+
+    Parameters
+    ----------
+    df_batch : pandas.DataFrame
+        One spectrum per row. Requires 'ms2_mzs' and
+        'ms2_normalized_intensities' (paired, nonempty, finite 1-D arrays),
+        'precursor_mz' (finite and positive), 'adduct', 'ionization_mode',
+        and 'collision_energy_ev'. Fragment m/z must be positive and
+        intensities must be in [0, 1], allowing 1e-6 above 1 for rounding.
+        At least one positive-intensity fragment must fall below max_mz.
+        Energy is a 1-D sequence of finite nonnegative values in eV.
+        An empty sequence or missing scalar represents unknown energy.
+    config : dict
+        Configuration returned by fit_feature_config on the training set,
+        optionally reloaded from JSON. Use the same vocabulary, grid, and
+        scaling constants for every batch passed to a given model.
+
+    Returns
+    -------
+    X : numpy.ndarray
+        Dense float32 matrix of shape (len(df_batch), config['input_dim']).
+        Columns appear in this order:
+
+        * n_bins fragment m/z bins, then n_bins precursor-minus-fragment bins.
+        * One precursor m/z value divided by precursor_scale.
+        * Adduct one-hot values in ID order, starting with the unknown slot.
+        * Three ion-mode slots: unknown, positive, negative. Mode names are
+          stripped and matched case-insensitively.
+        * Five energy values: mean, minimum, maximum (each divided by
+          energy_scale), count divided by energy_count_scale, and a missing
+          flag. Missing energy gives [0, 0, 0, 0, 1].
+
+        Rows follow the input order, including duplicate index labels.
+        An empty batch with the required columns returns a zero-row matrix.
+
+    Raises
+    ------
+    KeyError
+        If a required column or configuration key is missing.
+    TypeError
+        If config is not a dictionary.
+    ValueError
+        If configuration values are inconsistent, the output matrix would
+        exceed 256 MiB, or a spectrum cannot be encoded. Spectrum errors
+        include the original row index label.
+
+    Notes
+    -----
+    Weights are sqrt(intensity / maximum intensity of the entire spectrum),
+    including peaks outside the grid. Each channel independently keeps
+    values in [0, max_mz) and takes the maximum weight per bin. Bin lookup
+    rounds values and edges to 12 decimal places. Mass differences of zero
+    enter the first bin. Normalized metadata are not clipped to [0, 1].
+    Neither the input table nor the configuration is modified.
+    """
+    columns = list(_SPECTRUM_INPUT_COLUMNS)
+    missing = [name for name in columns if name not in df_batch.columns]
+    if missing:
+        raise KeyError(f"Missing required columns: {missing}")
+    if not isinstance(config, dict):
+        raise TypeError("config must be a dictionary returned by fit_feature_config.")
+
+    width = config["bin_width"]
+    upper = config["max_mz"]
+    try:
+        n_bins = _feature_bin_count(width, upper)
+    except TypeError as exc:
+        raise ValueError(f"Invalid bin configuration: {exc}") from exc
+    stored_count = config["n_bins"]
+    if (
+        isinstance(stored_count, bool)
+        or not isinstance(stored_count, Integral)
+        or stored_count != n_bins
+    ):
+        raise ValueError("n_bins must agree with bin_width and max_mz.")
+
+    adduct_map = _validate_spectrum_metadata_config(config)
+    precursor_pos = 2 * n_bins
+    expected_dim = precursor_pos + 1 + (len(adduct_map) + 1) + 3 + 5
+    input_dim = config["input_dim"]
+    if (
+        isinstance(input_dim, bool) or not isinstance(input_dim, Integral)
+        or input_dim != expected_dim
+    ):
+        raise ValueError("input_dim must agree with the bin and category configuration.")
+
+    required_bytes = len(df_batch) * expected_dim * np.dtype(np.float32).itemsize
+    if required_bytes > 256 * 1024**2:
+        raise ValueError(
+            f"Output matrix requires {required_bytes / 1024**2:.1f} MiB. "
+            "Reduce the batch size to stay within 256 MiB."
+        )
+    X = np.zeros((len(df_batch), expected_dim), dtype=np.float32)
+    if df_batch.empty:
+        return X
+
+    with np.errstate(over="ignore"):
+        edges = np.round(np.arange(n_bins + 1) * float(width), 12)
+    if not np.isfinite(edges).all() or not (np.diff(edges) > 0).all():
+        raise ValueError("The rounded bin edges must be finite and strictly increasing.")
+
+    # Report conversion and floating-point errors at the originating spectrum.
+    with np.errstate(over="raise", invalid="raise", divide="raise"):
+        for i, row in enumerate(df_batch[columns].itertuples()):
+            try:
+                mz, intensity, precursor = _read_spectrum_peaks(
+                    row.ms2_mzs, row.ms2_normalized_intensities, row.precursor_mz
+                )
+                if not ((mz < upper) & (intensity > 0)).any():
+                    raise ValueError("No positive-intensity fragment in the binning range.")
+
+                weights = np.sqrt(intensity / intensity.max())
+                for values, offset in ((mz, 0), (precursor - mz, n_bins)):
+                    keep = (values >= 0) & (values < upper)
+                    rounded = np.round(values[keep], 12)
+                    bins = np.searchsorted(edges, rounded, side="right") - 1
+                    # A value just below the upper bound can round up to its edge.
+                    bins = np.minimum(bins, n_bins - 1)
+                    np.maximum.at(X[i, offset:offset + n_bins], bins, weights[keep])
+
+                _encode_spectrum_metadata(
+                    X[i, precursor_pos:], precursor, row.adduct, row.ionization_mode,
+                    row.collision_energy_ev, config,
+                )
+
+                if not np.isfinite(X[i]).all():
+                    raise ValueError("Encoded features contain a nonfinite value.")
+            except (TypeError, ValueError, FloatingPointError, OverflowError) as exc:
+                raise ValueError(f"Spectrum at index {row.Index!r}: {exc}") from exc
+
+    return X
+
+
+def iter_spectra(
+    path: str | Path,
+    *,
+    read_batch_size: int = 256,
+    include_targets: bool = True,
+) -> Iterator[dict]:
+    """Stream individual MS/MS spectra from a Parquet file in file order.
+
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        Parquet file containing paired peak arrays, precursor_mz, adduct,
+        ionization_mode, and collision_energy_ev.
+    read_batch_size : int, default 256
+        Maximum rows per Arrow read. Model batches may have a different size.
+    include_targets : bool, default True
+        Read the fingerprint column for supervised training or validation.
+        Set to False when reading an unlabeled prediction file.
+
+    Yields
+    ------
+    spectrum : dict
+        The six input fields, row_index, and optionally fingerprint, all from
+        the same row. row_index is the saved pandas index label, or the
+        zero-based file position if the file has no stored index.
+
+    Raises
+    ------
+    KeyError
+        If the file is missing a requested column.
+    ValueError
+        If read_batch_size is not a positive integer.
+    """
+    import pyarrow.parquet as pq
+
+    if (
+        isinstance(read_batch_size, bool) or not isinstance(read_batch_size, Integral)
+        or read_batch_size < 1
+    ):
+        raise ValueError("read_batch_size must be a positive integer.")
+
+    columns = list(_SPECTRUM_INPUT_COLUMNS)
+    if include_targets:
+        columns.append("fingerprint")
+
+    with pq.ParquetFile(path) as parquet:
+        schema = parquet.schema_arrow
+        missing = [name for name in columns if name not in schema.names]
+        if missing:
+            raise KeyError(f"Missing required columns: {missing}")
+
+        # A pandas RangeIndex may exist only in the file's schema metadata.
+        index_columns = (schema.pandas_metadata or {}).get("index_columns", [])
+        has_index_field = any(isinstance(col, str) for col in index_columns)
+        range_info = next((col for col in index_columns if isinstance(col, dict)), {})
+        index_start = range_info.get("start", 0)
+        index_step = range_info.get("step", 1)
+        file_position = 0
+        fields = ["row_index", *columns]
+
+        for record_batch in parquet.iter_batches(
+            batch_size=int(read_batch_size), columns=columns, use_pandas_metadata=True,
+        ):
+            frame = record_batch.to_pandas()
+            if not has_index_field:
+                start = index_start + file_position * index_step
+                frame.index = pd.RangeIndex(start, start + len(frame) * index_step, index_step)
+            file_position += len(frame)
+
+            for row in frame[columns].itertuples(index=True, name=None):
+                yield dict(zip(fields, row))
+
+
+def collate_spectra(
+    spectra: Sequence[dict],
+    config: dict,
+    *,
+    max_peaks: int = 128,
+) -> dict:
+    """Pad variable-length peak lists and build a Transformer batch on CPU.
+
+    Parameters
+    ----------
+    spectra : sequence of dict
+        One nonempty model batch of rows from iter_spectra, in input order.
+        Supply fingerprints for all rows or omit them from all rows.
+    config : dict
+        Configuration from fit_feature_config on the training set. Only the
+        adduct vocabulary and the three metadata scaling constants are used.
+    max_peaks : int, default 128
+        Keep at most this many peaks per spectrum. Higher intensity takes
+        priority; ties at the cutoff favor the original peak order. Retained
+        peaks are returned in ascending m/z order.
+
+    Returns
+    -------
+    batch : dict
+        CPU tensors with B spectra and L retained peaks in the longest row:
+
+        * peaks: float32 (B, L, 3). Each peak contains fragment m/z,
+          sqrt(intensity / full-spectrum maximum), and signed precursor m/z
+          minus fragment m/z. Padded peaks contain zeros.
+        * metadata: float32 (B, K + 10), where K is the number of known
+          adducts. Columns match the metadata tail of transform_spectra_batch:
+          scaled precursor m/z, adduct and mode one-hots, and five eV
+          features (mean, min, max, count, missing flag).
+        * padding_mask: bool (B, L + 1). The leading False reserves a
+          precursor token for the model. True marks a padded fragment.
+        * targets: float32 (B, 2048) containing binary Morgan fingerprints,
+          or None for an unlabeled batch.
+
+    Raises
+    ------
+    ValueError
+        If the batch is empty, max_peaks is invalid, or a row contains
+        invalid peaks, metadata, or a malformed or inconsistent target.
+        Row errors include row_index when available.
+    """
+    import torch
+
+    if len(spectra) == 0:
+        raise ValueError("Cannot collate an empty batch.")
+    if isinstance(max_peaks, bool) or not isinstance(max_peaks, Integral) or max_peaks < 1:
+        raise ValueError("max_peaks must be a positive integer.")
+
+    adduct_map = _validate_spectrum_metadata_config(config)
+    batch_size = len(spectra)
+    metadata = np.zeros((batch_size, len(adduct_map) + 10), dtype=np.float32)
+    has_targets = "fingerprint" in spectra[0]
+    targets = np.empty((batch_size, 2048), dtype=np.float32) if has_targets else None
+    peak_lists = []
+
+    with np.errstate(over="raise", invalid="raise", divide="raise"):
+        for i, row in enumerate(spectra):
+            try:
+                mz, intensity, precursor = _read_spectrum_peaks(
+                    row["ms2_mzs"], row["ms2_normalized_intensities"], row["precursor_mz"],
+                )
+                maximum = intensity.max()
+                if maximum <= 0:
+                    raise ValueError("Expected at least one positive-intensity peak.")
+
+                # Use one set of indices for m/z, intensity and mass difference.
+                if len(mz) > max_peaks:
+                    strongest = np.argsort(-intensity, kind="stable")[:max_peaks]
+                    keep = np.sort(strongest)
+                    mz, intensity = mz[keep], intensity[keep]
+                order = np.argsort(mz, kind="stable")
+                mz = mz[order]
+                peak_lists.append(np.column_stack((
+                    mz, np.sqrt(intensity[order] / maximum), precursor - mz,
+                )).astype(np.float32))
+
+                _encode_spectrum_metadata(
+                    metadata[i], precursor, row["adduct"], row["ionization_mode"],
+                    row["collision_energy_ev"], config,
+                )
+                if ("fingerprint" in row) != has_targets:
+                    raise ValueError("Cannot mix labeled and unlabeled spectra in one batch.")
+                if has_targets:
+                    fp = np.asarray(row["fingerprint"])
+                    if (
+                        fp.shape != (2048,) or fp.dtype.kind not in "buif"
+                        or not ((fp == 0) | (fp == 1)).all()
+                    ):
+                        raise ValueError("fingerprint must contain exactly 2048 binary values.")
+                    targets[i] = fp
+            except (KeyError, TypeError, ValueError, FloatingPointError, OverflowError) as exc:
+                raise ValueError(f"Spectrum at index {row.get('row_index', i)!r}: {exc}") from exc
+
+    # Prepend only the mask slot; the model constructs the precursor token.
+    length = max(map(len, peak_lists))
+    peaks = np.zeros((batch_size, length, 3), dtype=np.float32)
+    padding_mask = np.ones((batch_size, length + 1), dtype=bool)
+    for i, spectrum_peaks in enumerate(peak_lists):
+        count = len(spectrum_peaks)
+        peaks[i, :count] = spectrum_peaks
+        padding_mask[i, :count + 1] = False
+
+    return {
+        "peaks": torch.from_numpy(peaks),
+        "metadata": torch.from_numpy(metadata),
+        "padding_mask": torch.from_numpy(padding_mask),
+        "targets": torch.from_numpy(targets) if has_targets else None,
+    }

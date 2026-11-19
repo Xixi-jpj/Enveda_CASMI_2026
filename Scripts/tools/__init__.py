@@ -6,9 +6,15 @@ from .cleaning import (
     merge_fingerprints,
     split_by_structure,
     fit_feature_config,
-    transform_spectra_batch,
     iter_spectra,
     collate_spectra,
+    validate_spectra,
+    iter_spectra_batches,
+    iter_dataframe_batches,
+)
+from .spectrum_fourier import (
+    FourierMassEncoding,
+    SpectrumFourierEncoder,
 )
 from .plotting import plot_mass_spectrum
 from .spectral_matcher import select_spaced_peaks, count_matched_peaks, search_enveda_spectra

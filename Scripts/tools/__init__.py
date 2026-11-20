@@ -16,5 +16,13 @@ from .spectrum_fourier import (
     FourierMassEncoding,
     SpectrumFourierEncoder,
 )
+from .spectrum_transformer import SpectrumTransformer
+from .spectrum_training_data import prepare_spectrum_training
+from .spectrum_training import (
+    SpectrumTrainingError,
+    train_spectrum_epoch,
+    validate_spectrum_model,
+    fit_spectrum_transformer,
+)
 from .plotting import plot_mass_spectrum
 from .spectral_matcher import select_spaced_peaks, count_matched_peaks, search_enveda_spectra

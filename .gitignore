@@ -7,3 +7,4 @@ __pycache__/
 Scripts/past_version.py
 /tests/
 /docs/
+/Checkpoints/

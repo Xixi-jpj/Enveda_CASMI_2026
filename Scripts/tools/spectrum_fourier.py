@@ -138,6 +138,8 @@ class SpectrumFourierEncoder(nn.Module):
             supplied. The leading mask position remains reserved for a future
             condition representation; no condition token is constructed here.
             Empty batches remain empty and retain their issue records.
+            feature_config_signature identifies the encoding settings for
+            downstream models, including the order of categorical features.
         """
         if not isinstance(batch, dict):
             raise TypeError("batch must be a dictionary from collate_spectra.")
@@ -182,6 +184,7 @@ class SpectrumFourierEncoder(nn.Module):
         result = {
             "peak_features": peak_features, "condition_features": condition_features,
             "padding_mask": mask, "targets": targets,
+            "feature_config_signature": self._feature_signature,
         }
         for name in ("row_indices", "file_positions", "structure_keys", "df_issues"):
             if name in batch:

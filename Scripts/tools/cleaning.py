@@ -1970,6 +1970,30 @@ def iter_dataframe_batches(
         yield batch
 
 
+def _cache_spectrum_for_shuffle(spectrum: dict) -> tuple[dict, bool]:
+    """Detach one selected row and losslessly pack its valid binary target."""
+    cached, packed_target = {}, False
+    for name, value in spectrum.items():
+        if name == "fingerprint":
+            try:
+                target = np.asarray(value)
+            except (TypeError, ValueError):
+                target = None
+            if (
+                target is not None and target.shape == (2048,)
+                and target.dtype.kind in "buif"
+                and ((target == 0) | (target == 1)).all()
+            ):
+                cached[name] = np.packbits(target.astype(np.uint8, copy=False))
+                packed_target = True
+                continue
+        # Retaining an Arrow-backed NumPy view would pin the entire read
+        # batch. Invalid targets keep their original values for collate's
+        # issue collection; casting or packing them could conceal errors.
+        cached[name] = value.copy() if isinstance(value, np.ndarray) else value
+    return cached, packed_target
+
+
 def iter_spectra_batches(
     path: str | Path,
     config: dict,
@@ -1981,9 +2005,10 @@ def iter_spectra_batches(
     sampling: str = "all",
     seed: int = 42,
     epoch: int = 0,
-    shuffle_buffer_size: int = 1024,
+    shuffle_buffer_size: int | None = None,
+    show_progress: bool = False,
 ) -> Iterator[dict]:
-    """Stream checked Transformer batches with optional structure sampling.
+    """Build checked batches with global shuffling for structure sampling.
 
     Parameters
     ----------
@@ -2010,15 +2035,21 @@ def iter_spectra_batches(
         one spectrum uniformly within each structure for this epoch. Every
         indexed structure appears once before row-level validation, so no
         model batch contains two spectra from the same indexed structure.
+        All selected spectra are cached, then globally shuffled before any
+        model batch is yielded, regardless of their order in the file.
     seed : int, default 42
-        Nonnegative seed used only for structure sampling and buffer shuffle.
+        Nonnegative seed used only for structure sampling and global shuffle.
     epoch : int, default 0
         Nonnegative epoch number. Increment it each epoch to change the
         reproducible spectrum selection and shuffle without changing the
         global NumPy random state.
-    shuffle_buffer_size : int, default 1024
-        Maximum selected spectra retained for the bounded shuffle used by
-        structure sampling. This is not a global shuffle. 'all' never shuffles.
+    shuffle_buffer_size : int or None, default None
+        Deprecated compatibility argument. A positive integer is accepted but
+        ignored: structure sampling always uses a global shuffle. It no
+        longer limits memory or changes the order. 'all' never shuffles.
+    show_progress : bool, default False
+        Display a tqdm bar while caching the selected spectra for this epoch.
+        No cache or cache progress bar is used for sampling='all'.
 
     Yields
     ------
@@ -2041,21 +2072,30 @@ def iter_spectra_batches(
 
     Notes
     -----
-    Structure sampling scans the Parquet file sequentially and filters the
-    selected positions; it does not load all spectra or fingerprints. Memory
-    contains the row index, one Arrow batch, the selected shuffle buffer, and
-    one model batch. Selection and shuffling do not alter peak values. Use
-    'all' for complete evaluation and 'structure' for balanced training.
-    Exhaust or explicitly close this generator to release its input file.
+    Structure sampling scans Parquet once in read_batch_size chunks, caching
+    only this epoch's selected spectra in CPU memory. The first model batch
+    follows completion of this scan. Valid binary targets occupy 256 bytes
+    each while cached and are restored to 2048 values when batching. Peak
+    arrays are unchanged. Cache entries are released as they are consumed;
+    nothing is saved to disk. Memory scales with the number and lengths of
+    selected spectra, not a fixed shuffle buffer. Read-batch size does not
+    affect selection or shuffle order. 'all' remains a streaming reader.
+    Exhaust or explicitly close this generator to release files and cache.
     """
     import pyarrow.parquet as pq
 
     for name, value in (
         ("batch_size", batch_size), ("read_batch_size", read_batch_size),
-        ("shuffle_buffer_size", shuffle_buffer_size),
     ):
         if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
             raise ValueError(f"{name} must be a positive integer.")
+    if shuffle_buffer_size is not None and (
+        isinstance(shuffle_buffer_size, bool)
+        or not isinstance(shuffle_buffer_size, Integral) or shuffle_buffer_size < 1
+    ):
+        raise ValueError("shuffle_buffer_size must be a positive integer or None.")
+    if not isinstance(show_progress, bool):
+        raise TypeError("show_progress must be a boolean.")
     for name, value in (("seed", seed), ("epoch", epoch)):
         if isinstance(value, bool) or not isinstance(value, Integral) or value < 0:
             raise ValueError(f"{name} must be a nonnegative integer.")
@@ -2120,28 +2160,51 @@ def iter_spectra_batches(
         resolved_path, read_batch_size=read_batch_size,
         include_targets=include_targets,
     )
-    pending, shuffle_buffer = [], []
+    pending, selected_cache = [], []
     try:
+        if sampling == "structure":
+            # A bounded local shuffle cannot mix sources stored in large
+            # contiguous blocks. Retain this epoch's selected rows first,
+            # then permute the complete selection before yielding a batch.
+            with tqdm(
+                total=len(selected_positions), desc=f"Cache epoch {epoch + 1}",
+                unit="spectrum", disable=not show_progress, leave=False,
+                dynamic_ncols=True, mininterval=0.5,
+            ) as progress:
+                try:
+                    for spectrum in spectra:
+                        if spectrum["file_position"] not in selected_positions:
+                            continue
+                        selected_positions.remove(spectrum["file_position"])
+                        selected_cache.append(_cache_spectrum_for_shuffle(spectrum))
+                        progress.update(1)
+                        if not selected_positions:
+                            break
+                    if selected_positions:
+                        raise ValueError("Some selected file positions were not read from Parquet.")
+                finally:
+                    spectra.close()
+
+            # The cache was filled in file order. Its global permutation is
+            # independent of Arrow read sizes and the obsolete buffer limit.
+            for cache_position in rng.permutation(len(selected_cache)):
+                spectrum, packed_target = selected_cache[int(cache_position)]
+                selected_cache[int(cache_position)] = None
+                if packed_target:
+                    spectrum["fingerprint"] = np.unpackbits(spectrum["fingerprint"])
+                pending.append(spectrum)
+                if len(pending) == batch_size:
+                    yield collate_spectra(pending, config, include_targets=include_targets)
+                    pending.clear()
+            if pending:
+                yield collate_spectra(pending, config, include_targets=include_targets)
+            return
+
         for spectrum in spectra:
             if selected_positions is not None:
                 if spectrum["file_position"] not in selected_positions:
                     continue
                 selected_positions.remove(spectrum["file_position"])
-
-            if sampling == "structure":
-                # Detach selected arrays so one cached spectrum does not keep
-                # an entire Arrow read batch alive through NumPy views.
-                spectrum = {
-                    name: value.copy() if isinstance(value, np.ndarray) else value
-                    for name, value in spectrum.items()
-                }
-                if len(shuffle_buffer) < shuffle_buffer_size:
-                    shuffle_buffer.append(spectrum)
-                    if selected_positions:
-                        continue
-                    break
-                position = int(rng.integers(len(shuffle_buffer)))
-                spectrum, shuffle_buffer[position] = shuffle_buffer[position], spectrum
 
             pending.append(spectrum)
             if len(pending) == batch_size:
@@ -2150,14 +2213,9 @@ def iter_spectra_batches(
             if selected_positions is not None and not selected_positions:
                 break
 
-        if shuffle_buffer:
-            rng.shuffle(shuffle_buffer)
-            for spectrum in shuffle_buffer:
-                pending.append(spectrum)
-                if len(pending) == batch_size:
-                    yield collate_spectra(pending, config, include_targets=include_targets)
-                    pending.clear()
         if pending:
             yield collate_spectra(pending, config, include_targets=include_targets)
     finally:
         spectra.close()
+        selected_cache.clear()
+        pending.clear()

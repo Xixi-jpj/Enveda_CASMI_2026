@@ -1,9 +1,9 @@
-"""In-memory spectrum audits and structure-balanced fingerprint weights."""
+"""Spectrum audits, bit frequencies and exact-mass candidate metadata."""
 
 from copy import deepcopy
 from itertools import islice
 import math
-from numbers import Integral, Real
+from numbers import Integral
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +17,7 @@ from .cleaning import (
     _validate_spectrum_metadata_config,
     iter_spectra_batches,
 )
+from .spectrum_candidates import MassCandidatePool
 
 
 _TRAINING_ISSUE_COLUMNS = (*_SPECTRUM_ISSUE_COLUMNS, "split")
@@ -165,73 +166,284 @@ def _audit_training_split(
     }
 
 
+def _attach_structure_metadata(
+    path: Path, split: str, part: dict, read_batch_size: int,
+    mass_cache: dict, *, show_progress: bool,
+) -> None:
+    """Read structure/mass metadata without rereading peak or label arrays."""
+    import pyarrow.parquet as pq
+    from rdkit import Chem, rdBase
+    from rdkit.Chem import rdMolDescriptors
+
+    index, variants = part["index"], part["variants"]
+    positions = index["file_position"].to_numpy(dtype=np.int64)
+    target_ids = index["target_id"].to_numpy(dtype=np.int64)
+    keys = index["canonicalized_inchikey14"].to_numpy()
+    row_indices = index["row_index"].to_numpy()
+    smiles_by_target = {int(i): set() for i in variants["target_id"]}
+    precursor_mz = np.full(len(index), np.nan, dtype=np.float64)
+    adducts = np.empty(len(index), dtype=object)
+    adducts[:] = None
+    issues, reported = [], set()
+
+    def report(target_id, field, code, message, row_number=None):
+        marker = (target_id, field, code, message)
+        if marker in reported:
+            return
+        reported.add(marker)
+        row = row_number
+        issues.append(_training_data_issue(
+            str(path), split, field, code, message,
+            position=None if row is None else int(positions[row]),
+            row_index=None if row is None else row_indices[row],
+            key=None if row is None else keys[row], blocking=True,
+        ))
+
+    with pq.ParquetFile(path) as parquet:
+        columns = ["canonicalized_inchikey14", "canonicalized_smiles_list", "precursor_mz", "adduct"]
+        missing = set(columns) - set(parquet.schema_arrow.names)
+        if missing:
+            report(None, "canonicalized_smiles_list", "missing_structure_metadata", f"Missing metadata columns: {sorted(missing)}.")
+        else:
+            offset, visited = 0, 0
+            with tqdm(
+                total=parquet.metadata.num_rows, desc=f"Mass metadata {split}",
+                unit="spectrum", dynamic_ncols=True, mininterval=0.5,
+                disable=not show_progress,
+            ) as progress:
+                for batch in parquet.iter_batches(batch_size=read_batch_size, columns=columns):
+                    stop = offset + batch.num_rows
+                    first, last = np.searchsorted(positions, [offset, stop])
+                    if last > first:
+                        selected = batch.take(positions[first:last] - offset).to_pylist()
+                        for row_number, row in zip(range(first, last), selected):
+                            target_id = int(target_ids[row_number])
+                            visited += 1
+                            precursor_mz[row_number] = row["precursor_mz"]
+                            adducts[row_number] = row["adduct"]
+                            if row["canonicalized_inchikey14"] != keys[row_number]:
+                                report(target_id, "canonicalized_inchikey14", "changed_structure_metadata", "Structure metadata no longer matches the audited row.", row_number)
+                                continue
+                            smiles_list = row["canonicalized_smiles_list"]
+                            if not isinstance(smiles_list, list) or not smiles_list:
+                                report(target_id, "canonicalized_smiles_list", "missing_canonical_smiles", "A nonempty canonicalized_smiles_list is required for exact mass.", row_number)
+                                continue
+                            for smiles in smiles_list:
+                                if not isinstance(smiles, str) or not smiles.strip():
+                                    report(target_id, "canonicalized_smiles_list", "invalid_canonical_smiles", "Canonical SMILES entries must be nonempty strings.", row_number)
+                                    continue
+                                if smiles not in mass_cache:
+                                    try:
+                                        with rdBase.BlockLogs():
+                                            mol = Chem.MolFromSmiles(smiles)
+                                        if mol is None or mol.GetNumAtoms() == 0:
+                                            raise ValueError("RDKit could not parse a nonempty molecule.")
+                                        mass = float(rdMolDescriptors.CalcExactMolWt(mol))
+                                        if not math.isfinite(mass) or mass <= 0:
+                                            raise ValueError("RDKit exact mass must be finite and positive.")
+                                        mass_cache[smiles] = (mass, None)
+                                    except Exception as exc:
+                                        mass_cache[smiles] = (None, f"{type(exc).__name__}: {exc}")
+                                mass, error = mass_cache[smiles]
+                                if error is not None:
+                                    report(target_id, "canonicalized_smiles_list", "invalid_exact_mass_structure", f"SMILES {smiles!r}: {error}", row_number)
+                                    continue
+                                smiles_by_target[target_id].add(smiles)
+                    progress.update(batch.num_rows)
+                    offset = stop
+            if visited != len(index):
+                report(None, "file_position", "missing_structure_metadata_rows", "Not every audited row was found during the metadata scan.")
+
+    all_smiles, all_masses, scalar_masses = [], [], []
+    for target_id in variants["target_id"]:
+        smiles = sorted(smiles_by_target[int(target_id)])
+        masses = sorted({mass_cache[value][0] for value in smiles})
+        if not masses:
+            report(int(target_id), "exact_mass", "missing_variant_exact_mass", f"No valid exact mass remains for target variant {target_id}.")
+        all_smiles.append(smiles)
+        all_masses.append(masses)
+        scalar_masses.append(masses[0] if len(masses) == 1 else np.nan)
+    variants["canonicalized_smiles_list"] = pd.Series(all_smiles, index=variants.index, dtype=object)
+    variants["exact_masses"] = pd.Series(all_masses, index=variants.index, dtype=object)
+    variants["exact_mass"] = pd.Series(scalar_masses, index=variants.index, dtype="float64")
+    index["precursor_mz"] = precursor_mz
+    index["adduct"] = adducts
+    if issues:
+        part["issues"] = pd.concat([
+            part["issues"], pd.DataFrame(issues, columns=_TRAINING_ISSUE_COLUMNS),
+        ], ignore_index=True)
+
+
+def _build_candidate_pool(train: dict, val: dict, mass_cache: dict) -> MassCandidatePool:
+    """Keep all exact-mass variants, retaining a single row per key/label/mass."""
+    records, fingerprints, seen = [], [], set()
+    for split, part in (("train", train), ("val", val)):
+        counts = part["variants"].groupby("canonicalized_inchikey14")["n_spectra"].sum()
+        variant_counts = part["variants"]["canonicalized_inchikey14"].value_counts()
+        for variant in part["variants"].sort_values(["canonicalized_inchikey14", "target_id"]).itertuples(index=False):
+            packed = part["targets"][int(variant.target_id)]
+            by_mass = {}
+            for smiles in variant.canonicalized_smiles_list:
+                by_mass.setdefault(mass_cache[smiles][0], []).append(smiles)
+            for mass, smiles in sorted(by_mass.items()):
+                identity = (variant.canonicalized_inchikey14, packed, mass)
+                if identity in seen:
+                    # Cross-split overlap is already a blocking preparation issue.
+                    continue
+                seen.add(identity)
+                records.append({
+                    "canonicalized_inchikey14": variant.canonicalized_inchikey14,
+                    "canonicalized_smiles_list": sorted(smiles),
+                    "exact_mass": mass, "split": split, "target_id": int(variant.target_id),
+                    "n_spectra": int(variant.n_spectra),
+                    "structure_spectra": int(counts[variant.canonicalized_inchikey14]),
+                    "n_target_variants": int(variant_counts[variant.canonicalized_inchikey14]),
+                })
+                fingerprints.append(packed)
+    columns = [
+        "canonicalized_inchikey14", "canonicalized_smiles_list", "exact_mass", "split",
+        "target_id", "n_spectra", "structure_spectra", "n_target_variants",
+    ]
+    frame = pd.DataFrame(records, columns=columns)
+    packed = np.frombuffer(b"".join(fingerprints), dtype=np.uint8).reshape(-1, 256)
+    return MassCandidatePool(frame, packed)
+
+
+def _attach_observed_masses(path: Path, part: dict) -> None:
+    """Record adduct-derived masses for the secondary validation diagnostic."""
+    from .spectrum_mass import neutral_mass_from_adduct
+
+    index, records = part["index"], []
+    masses = np.full(len(index), np.nan, dtype=np.float64)
+    columns = ["file_position", "row_index", "canonicalized_inchikey14", "precursor_mz", "adduct"]
+    for i, (position, row_index, key, precursor, adduct) in enumerate(index[columns].itertuples(index=False, name=None)):
+        try:
+            value = neutral_mass_from_adduct(precursor, adduct)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError("Observed neutral mass must be finite and positive.")
+            masses[i] = value
+        except (TypeError, ValueError) as exc:
+            issue = _training_data_issue(
+                str(path), "val", "adduct", "invalid_observed_mass", str(exc),
+                position=position, row_index=row_index, key=key,
+            )
+            issue.update(severity="warning", action="skip_observed_mass")
+            records.append(issue)
+    index["observed_neutral_mass"] = masses
+    if records:
+        part["issues"] = pd.concat([
+            part["issues"], pd.DataFrame(records, columns=_TRAINING_ISSUE_COLUMNS),
+        ], ignore_index=True)
+
+
+def _candidate_coverage(pool: MassCandidatePool, val: dict, *, show_progress: bool) -> dict:
+    """Count primary queries with at least two distinct mass-matched keys."""
+    val_keys = sorted(set(val["variants"]["canonicalized_inchikey14"]))
+    eligible, singletons, missing = 0, 0, 0
+    with tqdm(
+        total=len(val_keys), desc="Candidate coverage", unit="structure",
+        dynamic_ncols=True, mininterval=0.5, disable=not show_progress,
+    ) as progress:
+        for key in val_keys:
+            own_ids = pool.key_to_indices.get(key, np.empty(0, dtype=np.int64))
+            masses = np.unique(pool.masses[own_ids])
+            candidates = set()
+            for mass in masses:
+                candidates.update(pool.keys[pool.indices_within(float(mass))])
+            if len(candidates) >= 2:
+                eligible += 1
+            elif len(candidates) == 1:
+                singletons += 1
+            else:
+                missing += 1
+            progress.update(1)
+    return {
+        "n_structures": len(pool.key_to_indices), "n_variants": len(pool),
+        "n_val_queries": len(val_keys), "n_val_nontrivial_queries": eligible,
+        "n_val_singleton_queries": singletons, "n_val_missing_candidates": missing,
+    }
+
+
 def prepare_spectrum_training(
     train_path: str | Path,
     val_path: str | Path,
     config: dict,
     *,
     read_batch_size: int = 256,
-    pos_weight_max: float = 10.0,
     show_progress: bool = True,
 ) -> dict:
-    """Audit both splits and prepare structure-balanced BCE training in memory.
+    """Audit spectra, fit training bit frequencies and build mass candidates.
 
     Parameters
     ----------
     train_path, val_path : str or pathlib.Path
-        Training and validation Parquet files. Each is scanned once using
-        iter_spectra_batches with sampling='all'. Peak arrays and unpacked
-        batch labels remain bounded by read_batch_size. No model is run.
+        Training and validation Parquet files. One streaming spectrum audit
+        is followed by a scan of structure and precursor metadata only.
+        Peak arrays and unpacked labels remain bounded by read_batch_size.
+        No model is run. canonicalized_smiles_list is required for masses.
     config : dict
         Version-3 feature configuration fitted on the training data. Both
         files use this same configuration; validation categories never
         change its vocabulary.
     read_batch_size : int, default 256
         Maximum spectra per Arrow read and input-validation batch.
-    pos_weight_max : float, default 10
-        Finite upper bound, at least 1, for positive-label weights. For each
-        bit, let P be the expected positive count after choosing one spectrum
-        uniformly within each of N unique training structures. Each label
-        variant contributes its spectrum fraction within its structure.
-        Use clip((N - P + 1) / (P + 1), 1, pos_weight_max). Smoothing
-        avoids division by zero; the lower bound keeps all-positive bits
-        trainable. Validation labels never contribute to these weights.
     show_progress : bool, default True
         Show separate tqdm progress bars for the training and validation
-        audits. Totals count original file rows, including rejected spectra;
+        audits and mass metadata scans. Totals count original file rows;
         multiple issue records for one row do not advance progress twice.
-        False disables both progress bars without changing the preparation.
+        False disables progress bars without changing the preparation.
 
     Returns
     -------
     prepared : dict
         In-memory preparation with the following entries:
 
-        * preparation_version: 2. Earlier one-label-per-key preparation
+        * preparation_version: 3. Earlier weighted-BCE preparation
           dictionaries must be regenerated with this function.
         * config and feature_config_signature: a configuration copy and its
           identity, shared by readers, Fourier encoder and model.
         * train_path, val_path: resolved source-file paths as strings.
         * train_index, val_index: valid-row DataFrames containing
-          file_position, row_index, canonicalized_inchikey14 and target_id.
+          file_position, row_index, canonicalized_inchikey14, target_id,
+          precursor_mz and adduct. The latter two support observed-mass
+          diagnostics; they are not substituted for structure exact masses.
+          val_index additionally contains observed_neutral_mass. Unsupported
+          adducts produce NaN and a nonblocking skip_observed_mass warning.
           target_id identifies the row's own label within its split. Their
           source_file attrs record path, byte size and modification time.
         * train_targets, val_targets: dictionaries mapping each split-local
           integer target_id to its np.packbits fingerprint (256 bytes).
           Distinct (structure key, fingerprint) pairs receive distinct IDs.
         * train_variants, val_variants: tables with target_id, structure key,
-          n_spectra and structure_fraction (variant spectra / key spectra).
+          n_spectra and structure_fraction (variant spectra / key spectra),
+          canonicalized_smiles_list, exact_masses and exact_mass. exact_masses
+          retains every distinct mass; exact_mass is NaN when masses differ.
         * df_target_variants: both variant tables with an additional split
           column. Multiple variants of one key are informational, not errors.
-        * pos_weight: CPU float32 tensor of shape (2048,).
+        * bit_frequencies: CPU float32 tensor of shape (2048,), estimated
+          only from training labels. Each structure contributes total weight
+          1; each of its label variants contributes its spectrum fraction.
+          These frequencies initialize model output bias; BCE is unweighted.
         * df_bit_statistics: bit, positive_count, negative_count,
-          positive_fraction and pos_weight for all 2048 training-label bits.
+          positive_fraction for all 2048 training-label bits.
           Positive and negative counts are expected counts and may be
           fractional; each training structure contributes a total mass of 1.
         * df_issues: existing input-issue columns plus split ('train' or
           'val'). Ordinary bad rows are excluded. Overlapping split identities
           and empty splits have action='block_training'. Different valid
           fingerprints within one structure key do not create issue records.
+          Invalid or missing structure metadata blocks candidate evaluation
+          and training, rather than silently removing true structures.
+        * candidate_pool: MassCandidatePool containing all train and val
+          (structure key, fingerprint, exact mass) variants. Ranking must
+          collapse matching variants to one score per key by taking max.
+          Training negative sampling must request train_only=True.
+        * df_candidates: descriptive copy of the candidate-variant table.
+        * ranking_config: 10 ppm window, variant-aggregation policy,
+          structure-derived query-mass source and RDKit version.
+        * ranking_summary: candidate variant/key counts and validation
+          counts for nontrivial, singleton and missing candidate queries.
+          No nontrivial validation queries is a blocking preparation issue.
         * ready: False when any blocking issue remains. Training must reject
           such a preparation even if its remaining indices are nonempty.
         * summary: row, accepted-spectrum, accepted-structure, target-variant,
@@ -252,6 +464,13 @@ def prepare_spectrum_training(
     Training/validation key overlap blocks training even when the two splits
     contain different fingerprints. This function never repartitions data.
 
+    RDKit CalcExactMolWt is applied once per unique supplied canonical SMILES.
+    No adduct ions are added, charges changed or new standardization applied.
+    Multiple labels and masses per key remain separate candidate variants,
+    while the ranked identity remains canonicalized_inchikey14. True exact
+    masses describe an oracle-mass offline ranking benchmark, not a test-time
+    observable feature. They are never supplied as model input features.
+
     Packed labels occupy 256 bytes per (structure key, fingerprint) rather
     than storing an extra float32 label matrix for every spectrum. Memory
     also contains lightweight row indices and issue records. Arrays of all spectra or
@@ -261,11 +480,6 @@ def prepare_spectrum_training(
     _validate_spectrum_metadata_config(config)
     if isinstance(read_batch_size, bool) or not isinstance(read_batch_size, Integral) or read_batch_size < 1:
         raise ValueError("read_batch_size must be a positive integer.")
-    if (
-        isinstance(pos_weight_max, bool) or not isinstance(pos_weight_max, Real)
-        or not math.isfinite(pos_weight_max) or pos_weight_max < 1
-    ):
-        raise ValueError("pos_weight_max must be finite and at least 1.")
     if not isinstance(train_path, (str, Path)) or not isinstance(val_path, (str, Path)):
         raise TypeError("train_path and val_path must be Parquet paths.")
     if not isinstance(show_progress, bool):
@@ -282,6 +496,13 @@ def prepare_spectrum_training(
         val_path, "val", feature_config, int(read_batch_size),
         show_progress=show_progress,
     )
+    mass_cache = {}
+    for path, split_name, part in ((train_path, "train", train), (val_path, "val", val)):
+        _attach_structure_metadata(
+            path, split_name, part, int(read_batch_size), mass_cache,
+            show_progress=show_progress,
+        )
+    _attach_observed_masses(val_path, val)
     for path, split in ((train_path, train), (val_path, val)):
         if _file_identity(path) != split["index"].attrs["source_file"]:
             raise ValueError("A spectrum file changed during preparation; audit both splits again.")
@@ -318,19 +539,28 @@ def prepare_spectrum_training(
     # Roundoff in a sum of fractions must not produce negative counts.
     positive_count = np.clip(positive_count, 0.0, float(n_structures))
     negative_count = n_structures - positive_count
-    weights = np.clip(
-        (negative_count + 1.0) / (positive_count + 1.0), 1.0, float(pos_weight_max),
-    ).astype(np.float32)
     fraction = positive_count / n_structures if n_structures else np.zeros(2048, dtype=np.float64)
     bit_statistics = pd.DataFrame({
         "bit": np.arange(2048, dtype=np.int64),
         "positive_count": positive_count,
         "negative_count": negative_count,
         "positive_fraction": fraction,
-        "pos_weight": weights,
     })
+    from rdkit import rdBase
+
+    candidate_pool = _build_candidate_pool(train, val, mass_cache)
+    ranking_summary = _candidate_coverage(candidate_pool, val, show_progress=show_progress)
+    if not ranking_summary["n_val_nontrivial_queries"]:
+        issue = _training_data_issue(
+            str(val_path), "val", "candidates", "no_nontrivial_validation_queries",
+            "No validation structure has at least two mass-matched candidate keys; MRR model selection is undefined.",
+            blocking=True,
+        )
+        issues = pd.concat([
+            issues, pd.DataFrame([issue], columns=_TRAINING_ISSUE_COLUMNS),
+        ], ignore_index=True)
     return {
-        "preparation_version": 2,
+        "preparation_version": 3,
         "config": feature_config,
         "feature_config_signature": signature,
         "train_path": str(train_path),
@@ -345,8 +575,17 @@ def prepare_spectrum_training(
             train["variants"].assign(split="train"),
             val["variants"].assign(split="val"),
         ], ignore_index=True),
-        "pos_weight": torch.from_numpy(weights.copy()),
+        "bit_frequencies": torch.from_numpy(fraction.astype(np.float32)),
         "df_bit_statistics": bit_statistics,
+        "candidate_pool": candidate_pool,
+        "df_candidates": candidate_pool.frame,
+        "ranking_config": {
+            "mass_tolerance_ppm": 10.0,
+            "candidate_policy": "max_over_mass_matched_variants",
+            "query_mass_source": "structure",
+            "rdkit_version": rdBase.rdkitVersion,
+        },
+        "ranking_summary": ranking_summary,
         "df_issues": issues,
         "ready": not bool(issues["action"].eq("block_training").any()),
         "summary": {"train": train["summary"], "val": val["summary"]},

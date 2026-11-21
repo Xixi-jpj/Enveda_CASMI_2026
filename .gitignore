@@ -4,7 +4,6 @@ __pycache__/
 /Data/
 /.vscode/
 *.code-workspace
-Scripts/past_version.py
-/tests/
+tests/
 /docs/
 /Checkpoints/

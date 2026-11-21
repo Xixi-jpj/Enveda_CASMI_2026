@@ -28,6 +28,11 @@ class SpectrumTransformer(nn.Module):
         Dropout probability in each Transformer layer, in the range [0, 1).
         Disabled by model.eval(). The two projection MLPs use GELU between
         their linear layers and do not apply additional dropout.
+    ranking_temperature : float, default 10
+        Finite positive initial temperature for candidate-ranking loss.
+        Stored as a trainable log_temperature parameter. Its exponential
+        is exposed through the ranking_temperature property; forward does
+        not divide fingerprint logits by this temperature.
 
     Notes
     -----
@@ -44,13 +49,20 @@ class SpectrumTransformer(nn.Module):
     are never read. This class does not perform Fourier encoding, sampling,
     training, file I/O, candidate ranking or loss calculation.
 
+    initialize_output_bias sets only the output bias from training-bit
+    frequencies. Its initialization flag and log_temperature are included
+    in state_dict so loading a trained model preserves both states.
+
     New Fourier batches carry a feature_config_signature, checked before
     inference. Older encoded dictionaries without a signature are accepted
     for compatibility; their vocabulary semantics cannot be verified from
     tensor dimensions alone. Reuse the same feature configuration.
     """
 
-    def __init__(self, config: dict, *, dropout: float = 0.1):
+    def __init__(
+        self, config: dict, *, dropout: float = 0.1,
+        ranking_temperature: float = 10.0,
+    ):
         super().__init__()
         _validate_spectrum_metadata_config(config)
         if (
@@ -58,6 +70,11 @@ class SpectrumTransformer(nn.Module):
             or not math.isfinite(dropout) or not 0 <= dropout < 1
         ):
             raise ValueError("dropout must be a finite real number in [0, 1).")
+        if (
+            isinstance(ranking_temperature, bool) or not isinstance(ranking_temperature, Real)
+            or not math.isfinite(ranking_temperature) or ranking_temperature <= 0
+        ):
+            raise ValueError("ranking_temperature must be a finite positive real number.")
 
         self._feature_config = deepcopy(config)
         self._feature_signature = _spectrum_config_signature(config)
@@ -96,6 +113,12 @@ class SpectrumTransformer(nn.Module):
         ])
         self.output_norm = nn.LayerNorm(self.d_model)
         self.output_head = nn.Linear(self.d_model, self.fingerprint_size)
+        self.log_temperature = nn.Parameter(
+            self.output_head.bias.new_tensor(math.log(float(ranking_temperature)))
+        )
+        self.register_buffer("_output_bias_initialized", torch.tensor(False, dtype=torch.bool))
+        # Reject values that overflow or underflow the parameter dtype.
+        self.ranking_temperature
 
     @property
     def feature_config(self) -> dict:
@@ -111,6 +134,62 @@ class SpectrumTransformer(nn.Module):
     def dtype(self) -> torch.dtype:
         """Return the parameter dtype used for incoming floating features."""
         return self.peak_mlp[0].weight.dtype
+
+    @property
+    def ranking_temperature(self) -> torch.Tensor:
+        """Return the positive learnable scalar used only by ranking loss."""
+        temperature = self.log_temperature.exp()
+        if not bool(torch.isfinite(temperature) & (temperature > 0)):
+            raise ValueError("The learned ranking temperature must remain finite and positive.")
+        return temperature
+
+    @property
+    def output_bias_initialized(self) -> bool:
+        """Report whether training-bit frequencies have initialized the bias."""
+        return bool(self._output_bias_initialized.item())
+
+    def initialize_output_bias(self, bit_frequencies, *, eps: float = 1e-6) -> None:
+        """Set fingerprint-output bias to the log odds of training-bit frequencies.
+
+        Parameters
+        ----------
+        bit_frequencies : array-like or torch.Tensor
+            One finite frequency in [0, 1] for each of the 2048 fingerprint
+            bits, computed only from training labels. Must be one-dimensional.
+            Frequencies should follow the same structure-balanced sampling
+            distribution as training, including multiple labels per structure.
+        eps : float, default 1e-6
+            Clip frequencies to [eps, 1 - eps] before computing log odds.
+            Must be finite, at least float64 machine epsilon, and less than
+            0.5. Clipping makes absent and always-present bits finite.
+
+        Notes
+        -----
+        Copies log(p / (1 - p)) into output_head.bias without gradients.
+        Output weights, other parameters and the caller's input are unchanged.
+        Sets a persistent initialization flag. An explicit call always applies
+        the supplied frequencies; the training wrapper can use the flag to
+        avoid resetting the bias of an already initialized or loaded model.
+        """
+        if (
+            isinstance(eps, bool) or not isinstance(eps, Real)
+            or not math.isfinite(eps) or not torch.finfo(torch.float64).eps <= eps < 0.5
+        ):
+            raise ValueError("eps must be finite, at least float64 epsilon, and less than 0.5.")
+        frequencies = torch.as_tensor(bit_frequencies, device=self.output_head.bias.device)
+        if frequencies.is_complex():
+            raise TypeError("bit_frequencies must contain real numbers.")
+        if frequencies.ndim != 1 or frequencies.shape[0] != self.fingerprint_size:
+            raise ValueError("bit_frequencies must have shape (2048,).")
+        if not bool(torch.isfinite(frequencies).all()) or bool(((frequencies < 0) | (frequencies > 1)).any()):
+            raise ValueError("bit_frequencies must be finite and lie in [0, 1].")
+        with torch.no_grad():
+            probabilities = frequencies.to(dtype=torch.float64).clamp(float(eps), 1.0 - float(eps))
+            bias = torch.logit(probabilities).to(dtype=self.output_head.bias.dtype)
+            if not bool(torch.isfinite(bias).all()):
+                raise ValueError("Frequency log odds must be finite in the model parameter dtype.")
+            self.output_head.bias.copy_(bias)
+            self._output_bias_initialized.fill_(True)
 
     def _prepare_inputs(self, encoded: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Validate encoded inputs and move only model features to its device."""

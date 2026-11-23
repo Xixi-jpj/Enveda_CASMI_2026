@@ -1,99 +1,270 @@
 # Enveda_CASMI_2026
 
-[Enveda CASMI 2026 Kaggle 比赛](https://www.kaggle.com/competitions/enveda-CASMI26-molecule-id-mass-spectra/overview)的质谱数据处理项目。目前主要处理 `enveda-180` 和 `pluskal_ms2`，通过两个 Notebook 完成数据清洗、结构规范化、分子指纹生成，以及训练集和本地测试集的准备。
+质谱到 Morgan 指纹的处理与训练项目。当前流程覆盖 `enveda-180`、`pluskal_ms2`、`riken`、`gnps`、`massbank`、`mona`、`spectraverse`、`msdial` 八个来源，统一使用 `cleaning.py` 产生的逐谱 DataFrame，训练准备由独立的 `spectrum_preparation.py` 负责。
 
-**运行准备**
+## 模块与数据格式
 
-将比赛的 `train.parquet` 放入项目的 `Data` 目录，在 VS Code 中选择项目 Python 环境作为 Notebook 内核。主要依赖可以在 Notebook 中安装：
-
-```python
-%pip install pandas numpy matplotlib pyarrow tqdm ipykernel "rdkit==2026.3.3"
-```
-
-`canonicalize_smiles()` 要求 `rdBase.rdkitVersion` 为 `2026.03.3`，对应上述 RDKit 安装版本。两个 Notebook 均位于 `Scripts` 目录；运行时工作目录也应为该目录，才能正确执行 `import tools` 和 `../Data/...` 相对路径。
-
-多数保存单元格使用运行当天的日期，但部分读取路径及分组结果的保存路径仍固定为 `20261116`。运行前先将这些路径统一到同一批次目录，避免读取其他批次的数据。
-
-**两个 Notebook 的运行顺序**
-
-| 顺序 | Notebook | 主要工作 |
-| --- | --- | --- |
-| 1 | `data_cleaning.ipynb` | 读取比赛训练数据，筛选两个来源，清洗谱图并保存日志；按结构和 adduct 汇总谱图索引与前体 m/z 分布。 |
-| 2 | `cleaned_to_trainingtest_sets.ipynb` | 读取清洗结果，依次规范化 SMILES、生成指纹、将标签回填到谱图表，最后按结构划分训练集和本地测试集。 |
-
-第一个 Notebook 的前 5 个单元格是主要处理流程，后续为数据探索。探索部分有再次对已分组表调用分组函数的单元格，应按需调整后运行：该函数需要逐谱数据，不能接收 `precursor_mz` 已变成列表的汇总表。
-
-第二个 Notebook 保存各阶段的中间结果，便于分阶段读取和继续处理。其中 `df_issues` 会显示在 Notebook 中，但目前没有单独保存到文件。本地测试集来自训练数据的结构划分，与比赛提供的 `test.parquet` 不同。
-
-**`tools` 函数说明**
-
-所有下列函数均已通过包入口导出，可使用 `import tools` 后调用 `tools.函数名(...)`。函数返回处理结果；文件保存由 Notebook 完成。
-
-数据处理函数位于 `tools.cleaning`：
-
-| 函数 | 用途与主要返回值 |
+| 模块 | 职责 |
 | --- | --- |
-| `clean_enveda_pluskal_data(df_spectra, ...)` | 根据 `ingest_lib` 区分来源，过滤谱图和碎片峰。返回 `(df_cleaned, info_list)`，分别为清洗表和日志列表；更新 `num_peaks`，保留原始索引。 |
-| `group_spectra_by_structure(df_spectra)` | 按原始 `inchikey14 + adduct` 分组，返回结构键、adduct、去重升序的 `precursor_mz` 列表、`spectrum_indices`、`num_spectra` 和 `precursor_mz_range_ppm`。只汇总元数据，不合并峰数组。 |
-| `canonicalize_smiles(df_spectra)` | 按原始 `normalized_smiles` 分组，保留 `indices`，枚举并选择规范互变异构体，再移除立体化学信息。返回规范 SMILES、`canonicalized_inchikey14`、处理状态及错误信息。不同原始写法即使得到相同规范结构，仍各保留一行。 |
-| `build_structure_fingerprints(df_index)` | 为规范 SMILES 生成 Morgan 指纹，仅当结构键和完整指纹都相同时合并记录。返回 `(df_fingerprints, df_issues)`；成功表包含指纹、结构键、去重 SMILES 列表和关联谱图索引。 |
-| `merge_fingerprints(df_clean, df_fingerprint)` | 根据标签表中的 `indices` 将指纹及结构标签回填到逐谱数据。返回新表，保留原始行序和索引；未匹配的标签为空，已有同名标签列会被替换。 |
-| `split_by_structure(df_merge, test_size=0.05)` | 按 `canonicalized_inchikey14` 划分，返回 `(df_train, df_test, df_split)`。同结构的不同来源、adduct 和碰撞能谱图归入同一集合；划分表记录每个结构属于 `train` 还是 `test`。 |
+| `Scripts/tools/cleaning.py` | 八库谱图清洗、SMILES 规范化、打包指纹、额外过滤和结构划分。 |
+| `Scripts/tools/spectrum_preparation.py` | DataFrame 训练准备、输入审计、标签统计和候选池构建。 |
+| `Scripts/tools/spectrum_inputs.py` | 从训练 DataFrame 拟合特征配置、检查逐谱输入、解包当前 batch 标签、组批和全局结构抽样。 |
+| `Scripts/tools/spectrum_fourier.py` | 对碎片 m/z、前体与碎片差值、前体 m/z 做 Fourier 编码。 |
+| `Scripts/tools/spectrum_transformer.py` | 两个投影 MLP、384 维六层 Transformer、2048 位 logits 输出头。 |
+| `Scripts/tools/spectrum_training.py` | BCE + 排序损失训练、按结构验证、按非平凡查询 MRR@25 选最佳权重、早停和自动保存。 |
+| `Scripts/tools/spectrum_checkpoints.py` | 创建独立实验目录，原子写入模型状态、配置和表格。 |
+| `Scripts/tools/spectrum_candidates.py`、`spectrum_ranking.py`、`spectrum_mass.py` | 质量候选检索、排序损失与名次计算、adduct/质量工具。 |
+| `Scripts/tools/plotting.py`、`spectral_matcher.py` | 独立的绘图和基础匹配工具。 |
 
-主要规则：
+新表每行仍是一张谱图，主要列如下：
 
-- **清洗阈值**：仅对 Enveda 要求原始基峰强度至少为 `1000`；Pluskal 跳过该项。两个来源均保留归一化强度至少为 `0.001`、m/z 不超过 `precursor_mz + 2` 的峰，并要求至少剩余 `5` 个峰。各阈值设为 `None` 可关闭对应过滤；过滤后不重新归一化强度。
-- **分组 ppm**：`(最大 m/z - 最小 m/z) / ((最大 m/z + 最小 m/z) / 2) × 10⁶`，表示组内跨度，不是相对于理论质量的误差。去重后的 m/z 列表与谱图索引列表不保证一一对应。
-- **规范化状态**：`ok` 表示成功，`failed` 表示输入或处理失败，`needs_review` 表示互变异构枚举未完成。后两者不输出正式规范结构。
-- **指纹配置**：Morgan、`radius=2`、`2048` 位、`includeChirality=False`、`countSimulation=False`，返回一维 `uint8` 二进制数组。输入若有 `status` 列，只处理 `ok` 行；其他状态不会进入本阶段的 `df_issues`。
-- **标签回填**：谱图表索引必须唯一，每个索引在标签映射中最多出现一次；支持完整的 MultiIndex 标签。空索引列表被忽略。
-- **结构划分**：固定随机种子 `42`，先排序结构键再抽样。`test_size` 是结构比例，测试结构数向上取整，因此谱图比例可能不同。缺少结构键或指纹的行被排除；至少需要两个可用结构，并为训练集保留至少一个结构。此处只检查标签单元格是否缺失，不校验指纹内容。
-
-绘图和基础匹配函数位于 `tools.plotting` 与 `tools.spectral_matcher`：
-
-| 函数 | 用途与主要返回值 |
+| 列 | 内容 |
 | --- | --- |
-| `plot_mass_spectrum(ms2_mzs, ms2_normalized_intensities, ...)` | 绘制竖线质谱图，返回 `(fig, ax)`。输入为配对的一维数组，强度范围为 `[0, 1]`；不筛峰或归一化，可用 `plt.show()` 显示。 |
-| `select_spaced_peaks(ms2_mzs, ms2_normalized_intensities, ...)` | 按强度贪心选择峰，返回所选 m/z 和强度数组。默认最多 `20` 个峰，邻近排除半径为 `3` m/z，剩余候选的强度阈值为 `0.02`。 |
-| `count_matched_peaks(query_mzs, reference_mzs, ...)` | 返回 `(匹配查询峰数, 查询峰总数)`。默认绝对 m/z 容差为 `0.5`；不使用强度，一个参考峰可以匹配多个查询峰。 |
-| `search_enveda_spectra(...)` | 按相同 adduct 和严格小于 `1` 的前体 m/z 差筛选参考谱，使用上述默认选峰与匹配参数，返回按 `match_count` 降序排列的候选表，同时包含 `total_count`。 |
+| `ms2_mzs`、`ms2_normalized_intensities` | 长度一致的逐峰数组。 |
+| `precursor_mz`、`adduct`、`ionization_mode`、`collision_energy_ev` | 测量条件；碰撞能为列表或缺失值。 |
+| `canonicalize_smiles` | 单个规范化 SMILES 字符串。 |
+| `canonicalize_inchikey14` | 单个 14 位结构键；注意这里没有 `canonicalized` 的 `d`。 |
+| `canonicalize_exact_mass` | 规范化步骤已经计算的分子精确质量。 |
+| `fingerprint` | Morgan 2048 位，按 `bitorder='big'` 打包成一个长度为 256 的 `bytes`。 |
 
-基础匹配采用 m/z 绝对差，不是 ppm 容差。`search_enveda_spectra()` 的 `base_peak_intensity` 和 `collision_energy_ev` 参数目前不参与筛选或评分。
+指纹参数固定为 radius=2、fpSize=2048、不使用手性、不使用 count simulation。准备和训练不接受旧版每行 2048 元素的指纹数组。只有当前 batch 的标签才解包为 `[B, 2048]` 的 float32 tensor；表和标签缓存保持打包形式。
 
-**主要调用流程**
+结构规范化要求 RDKit `2026.03.3`。其余运行依赖包括 pandas、NumPy、PyArrow、PyTorch、tqdm；绘图还需 matplotlib。以下示例在 `Scripts` 目录执行，使用 `import tools`。若从项目根目录运行，可用 `from Scripts import tools`，并相应调整相对路径。
 
-以下代码在 `Scripts` 工作目录中运行。结构/adduct 分组用于汇总检查；规范化和指纹生成继续使用逐谱清洗表。
+## 从原始数据开始
 
 ```python
 import pandas as pd
 import tools
 
-df = pd.read_parquet("../Data/train.parquet")
-source = df.loc[df["ingest_lib"].isin(["enveda-180", "pluskal_ms2"])]
+# 完整读取；不再提供 Parquet 流式读取接口。
+df_raw = pd.read_parquet('../Data/train.parquet')
+df_cleaned, df_cleaning_issues, info_list = tools.clean_all_libs_data(df_raw)
 
-df_cleaned, info_list = tools.clean_enveda_pluskal_data(source)
-df_grouped = tools.group_spectra_by_structure(df_cleaned)
-
-df_canonicalized = tools.canonicalize_smiles(df_cleaned)
-df_fingerprints, df_issues = tools.build_structure_fingerprints(df_canonicalized)
-df_merged = tools.merge_fingerprints(df_cleaned, df_fingerprints)
-df_train, df_test, df_split = tools.split_by_structure(df_merged, test_size=0.05)
+df_canonicalized, df_canonicalization_issues = tools.canonicalize_all_libs_smiles(
+    df_cleaned,
+    mass_range=(100.0, 1500.0),
+    precursor_ppm_threshold=10.0,
+    return_issues=True,
+)
+df_fingerprinted, df_fingerprint_issues = tools.build_all_libs_fingerprints(
+    df_canonicalized,
+)
+df_extra_cleaned, df_extra_issues, extra_summary = tools.extra_cleaning(
+    df_fingerprinted,
+)
+df_train, df_test = tools.split_all_libs_by_structure(
+    df_extra_cleaned, test_size=0.05, seed=42,
+)
 ```
 
-**Notebook 保存的文件**
+清洗默认保留原谱最高强度 0.1% 及以上的峰，去掉高于前体 +2 Da 的峰，要求至少 5 峰，最多保留 127 个最强峰，并对保留峰重新归一化。可调整各阈值。清洗本身不计算结构质量；质量计算、质量范围和前体误差检查在后续规范化函数中完成。
 
-```text
-Data/cleaned/YYYYMMDD/
-├── enveda_pluskal_cleaned.parquet         # 清洗后的逐谱数据
-├── enveda_pluskal_cleaned_log.txt         # 清洗日志
-├── enveda_pluskal_grouped.parquet         # 原始结构与 adduct 的汇总
-├── enveda_pluskal_canonicalized.parquet   # 规范结构与状态报告
-├── enveda_pluskal_fingerprints.parquet    # 结构指纹及关联谱图索引
-├── enveda_pluskal_merged.parquet          # 回填结构标签后的逐谱数据
-└── training/
-    ├── enveda_pluskal_train.parquet      # 本地训练集
-    ├── enveda_pluskal_test.parquet       # 本地测试集
-    └── enveda_pluskal_split.parquet      # 结构划分映射
+规范化会排除同位素、自由基、非零净电荷、多片段等不符合当前规则的结构；互变异构枚举未完成时保留 Canonicalize 的输出并记录 `needs_review`。指纹按唯一 SMILES 缓存计算结果，直接加回逐谱表。划分以结构键为单位，随后分别打乱训练和测试谱图行；相同键不会跨集合。
+
+上述函数只返回结果/问题表或打印统计，不自动保存数据、审计文件或模型。文件保存由调用者明确执行。
+
+## 指纹生成后的额外清洗
+
+`tools.extra_cleaning(df)` 接收已经清洗、规范化和生成指纹的逐谱表，返回 `(df_extra_cleaned, df_issues, summary)`。保留行的顺序、原索引（允许重复/MultiIndex）、峰数组、结构标签、256 字节指纹、其他列和 attrs。只修改需要统一的 `adduct` 以及需要清空的 `collision_energy_ev`；没有重新计算质量或指纹。
+
+```python
+df_extra_cleaned, df_extra_issues, summary = tools.extra_cleaning(
+    df_fingerprinted,
+    show_progress=True,
+    verbose=True,
+)
+print(pd.Series(summary))
+print(df_extra_issues.to_string(index=False))
 ```
 
-这些 Parquet 保存时包含索引。后续标签关联依赖原始索引，处理中应保持一致。`Data`、`.venv` 和本地 `tests` 目录已在 `.gitignore` 中排除。
+规则如下：
+
+1. 删除已有 `is_low_resolution=True` 的行；不重新根据仪器或小数位数判定分辨率。该列必须是非缺失布尔值，错误类型直接报错，避免把字符串 `"False"` 当成真。
+2. 按分子倍数、电荷和净元素增减解析 adduct，删除所有多电荷、多聚体以及裸单体 `[M]+`/`[M]-`。缺失或无法解析的 adduct 删除并登记。
+3. 仅把十种等价 adduct 统一为 `[M+H]+`、`[M+NH4]+`、`[M-H2O+H]+`、`[M-2H2O+H]+`、`[M+Na]+`、`[M+K]+`、`[M-H]-`、`[M-H2O-H]-`、`[M+CH2O2-H]-`、`[M+Cl]-`。例如 `[M-H3O]-` 改为 `[M-H2O-H]-`。其他可解析的单电荷、非裸单体按用户规则保留原写法，不把十种列表当作白名单。
+4. 对最终保留行，按下表处理碰撞能。缺失统一写为标量 `np.nan`，不填零，不从原始能量文字推算 eV。
+
+| 判定优先级 | 条件 | `collision_energy_ev` |
+| --- | --- | --- |
+| 1 | `collision_energy_orig` 明确含 HCD，包括 `35HCD` | 保留现有值，即使仪器带离子阱，或同串还含 CID |
+| 2 | 没有 HCD，但明确含 CID，包括 SORI CID | 任意仪器均设为 NaN |
+| 3 | 都没写；仪器明确含 ITFT、QIT-FT、IT-TOF/ITTOF、LTQ、Ion Trap 或独立 IT/QIT/LIT | 设为 NaN |
+| 4 | 都没写；仅有 Orbitrap、Hybrid FT、QFT、Q-Exactive、QTOF 或其他/未知仪器名称 | 保留现有值 |
+
+仪器名称回退是用户选择的处理规则，不代表已确认每张谱的碎裂方式。`collision_energy_orig` 为可选列，仅用于识别 HCD/CID 文字；缺列时使用仪器回退规则。`collision_energy_orig_units` 不参与判断。必要列为 `is_low_resolution`、`adduct`、`instrument_type`、`collision_energy_ev`；缺列或非法参数直接报错。
+
+`df_issues` 沿用清洗模块的行位置、原索引、来源、字段、问题码、严重级别、动作、说明字段。记录每个删除原因、保留行的 adduct 改写和能量修改；明确 HCD 覆盖离子阱/CID 证据时也登记保留例外。普通未修改行不逐行写日志。
+
+`summary` 的 `input_spectra/output_spectra/dropped_spectra` 是输入、输出和去重后的删除张数。`dropped_low_resolution/dropped_multicharged_adduct/dropped_multimer_adduct/dropped_bare_molecular_ion/dropped_invalid_adduct` 按全部输入独立计数，原因可以重叠，不能相加当作删除总数。`adduct_renamed`、`collision_energy_cleared` 等修改数只统计最终保留的谱图。`cid_spectra` 包含本来就缺失的记录，`collision_energy_cleared` 仅统计非缺失值转 NaN，`collision_energy_missing_normalized` 统计 None/空列表等缺失表示转为 NaN。
+
+建议在结构划分之前调用。若对已有训练/验证表分别调用，应随后重新生成 `config` 和 `prepared`；删除数据或改写类别/条件后不要继续使用此前的准备结果。函数不修改传入表，不自动保存文件、不启动训练。
+
+## 已有训练表时的准备与训练
+
+以下路径对应当前清洗 Notebook 使用的保存目录；如数据保存到了其他位置，修改 `training_dir`。这里的 `df_test` 是本地验证集，不是比赛的未知标签测试集。
+
+```python
+from pathlib import Path
+import pandas as pd
+import torch
+import tools
+
+training_dir = Path('../Data/cleaned/20261120/training')
+df_train = pd.read_parquet(training_dir / 'train.parquet')
+df_test = pd.read_parquet(training_dir / 'test.parquet')
+
+prepared = tools.prepare_spectrum_training(
+    df_train=df_train,
+    df_test=df_test,
+    audit_batch_size=256,
+    show_progress=True,
+)
+print('ready:', prepared['ready'])
+print(prepared['summary'])
+print(prepared['ranking_summary'])
+print(prepared['df_issues'].to_string(index=False))
+```
+
+准备函数执行以下工作：
+
+1. 检查新格式的必需列和指纹格式声明；只从训练表拟合 adduct 词表与特征配置。也可通过 `config=` 传入已经保存的相同配置。
+2. 分批检查内存中的逐谱输入、结构键、SMILES、质量和打包标签，返回统一的 `df_issues`。`audit_batch_size` 是审计批量，不是从磁盘读取的批量，也不是训练 batch size。
+3. 建立有效谱图位置索引和 `(结构键, 指纹)` 标签变体。相同键可以有不同指纹，训练使用实际抽中谱图自己的标签。重复 DataFrame 索引可以保留；内部 `file_position` 表示原 DataFrame 中从 0 开始的行位置。
+4. 检查训练/验证结构交叉，包括有效结构键所在但因其他问题被跳过的行。统计训练结构均衡的位频率，用于输出偏置初始化。
+5. 直接复用 `canonicalize_exact_mass`，建立训练和验证的候选变体池。不会再次用 RDKit 计算结构质量；辅助 observed 指标继续由实测前体与 adduct 推算中性质量。
+6. 记录源内容摘要和配置签名；返回供训练/验证共享的 `prepared`。不启动训练，也不保存文件。
+
+普通坏谱图或错误长度/类型的指纹记录后跳过；非法结构元数据、同一 SMILES 质量矛盾、跨集合结构泄漏、没有可用谱图或没有至少两个候选的验证查询会阻止训练。通过 `prepared['ready']` 和问题表的 `action` 查看结果。
+
+`prepared['preparation_version']` 为 **5**；`prepared['config']['feature_version']` 为 **4**。新版条件特征已移除 base peak 数值和缺失标记，但默认保留峰数 `log1p`。原表可以继续带有 `base_peak_intensity`，它不参与模型输入、准备审计或来源内容摘要。原始峰强度仍正常用于选峰和平方根变换。
+
+`fit_feature_config(df_train, include_peak_count=True)` 控制是否保留峰数；旧 `include_quality_features` 参数已移除。设训练 adduct 词表长度为 K，默认 metadata 维度为 K+11，32 个 Fourier 周期后的条件维度为 K+75；关闭峰数则分别为 K+10 和 K+74。最终条件 token 仍为 384 维。旧 v3 config 会明确报错，需要重新生成 config、prepared 并创建模型；已有 packed 指纹无需重新生成。旧模型权重不能直接按新维度加载。
+
+准备结果保留必要列的私有 DataFrame，但嵌套峰数组为共享引用；使用期间不要原地修改峰数组或 prepared 内部表。训练/验证入口检查内容摘要，发现变化时需重新准备；完整内容检查本身会产生一定扫描开销。
+
+准备成功后再明确调用训练：
+
+```python
+if not prepared['ready']:
+    raise ValueError('请先处理 prepared["df_issues"] 中 block_training 的问题。')
+
+config = prepared['config']
+torch.manual_seed(42)
+model = tools.SpectrumTransformer(config)
+
+# 执行此调用才开始训练；50 是示例上限，可按计划调整。
+result = tools.fit_spectrum_transformer(
+    model=model,
+    prepared=prepared,
+    epochs=50,
+    batch_size=32,
+    seed=42,
+    device='cuda' if torch.cuda.is_available() else 'cpu',
+    early_stop=True,
+    patience=10,
+    min_delta=0.0,
+    save_dir=Path('../Checkpoints/spectrum_transformer'),
+    save_last=True,
+)
+print(result['best_epoch'])
+print(result['best_metrics'])
+print(result['df_history'])
+print(result['epochs_completed'], result['stop_reason'])
+print(result['run_dir'])
+```
+
+每轮从每个训练结构均匀抽一张谱，再对所有抽中行做全局随机打乱；不会按来源库顺序或小缓冲区顺序训练。训练函数内完成组批、Fourier 编码和模型前向，无需预存 encoded。BCE 不使用 pos_weight；训练专用候选池提供难负例；排序温度可学习，lambda 使用既定 3000 步等待与 2000 步升温。验证遍历所有有效验证谱图，按结构汇总 logits，候选同键变体取质量匹配后的最高分，并列使用平均名次。以候选键数至少 2 的 MRR@25 选择并恢复最佳权重。
+
+早停默认监控主 MRR@25，`patience=10` 表示连续 10 轮没有显著提升后停止。`min_delta=0` 时任何严格提升都重置计数，持平不重置。设置非零 min_delta 后，以“超过上次显著提升时的分数 + min_delta”为重置条件，期间小进步可以累积；最佳模型仍按实际最高分保存，避免遗漏小幅但真实的提升。`epochs` 是最大轮数，`early_stop=False` 关闭早停。余弦学习率按最大轮数规划，早停不会压缩学习率曲线；排序损失 warmup 期间也正常计入早停判断。
+
+每次调用仍创建新的优化器、epoch 计数和调度器，没有 `resume_from` 参数。最后状态保存了相关状态，但再次调用 fit 不会自动恢复它们。单独验证可调用：
+
+```python
+validation = tools.validate_spectrum_model(
+    model, prepared, batch_size=32, show_progress=True,
+)
+print(validation['metrics'])
+```
+
+### 自动保存与重新加载
+
+`save_dir=None` 不产生任何文件；传入目录后，函数会在其中创建带 UTC 时间和随机后缀的独立实验子目录，不覆盖以前的实验。在完整验证每个 epoch 后更新记录；正常结束或早停后，内存中的 model 恢复为最佳权重并处于 eval 模式。
+
+| 文件 | 内容 |
+| --- | --- |
+| `best.pt` | 验证主 MRR@25 最高一轮的模型参数、模型构造参数、feature config、指标、epoch 和全局更新步数。 |
+| `last.pt` | 最后完整验证的一轮的模型、优化器、调度器、Torch/CUDA 随机状态，以及早停状态；它是在恢复最佳模型之前保存的。`save_last=False` 不写此文件。 |
+| `feature_config.json`、`training_config.json` | 特征配置和训练参数。 |
+| `history.csv` | 每轮训练与验证指标，以及早停计数。 |
+| `issues.csv` | 准备和训练/验证中汇总的问题。 |
+| `run_summary.json` | 运行状态、完成轮数、最佳轮次、停止原因和保存路径。 |
+
+每个文件先写到同目录临时文件，完成后原子替换。保存失败会报错，不会把未完成文件冒充成功 checkpoint；一组文件的更新不是整个目录级事务，因此写入中途失败时，各文件可能停留在不同轮次。若一轮训练或验证中途异常或中断，不将半轮模型写入 `last.pt`，之前已保存的完整 checkpoint 保留。更早完成的参数更新不会自动回滚。函数会尽力把失败状态写入 `run_summary.json`；如果报告也写入失败，保留最初的异常，并附加报告失败原因。
+
+`run_summary.json` 的 `optimizer_steps` 记录已经完成优化和调度的更新数，`completed_epoch_optimizer_steps` 只统计已完整验证的轮次。因此训练完成但验证失败时，两者可能不同；`epochs_completed` 也只统计完整验证的轮次。
+
+保存的 checkpoint 是字典，可以这样加载最佳模型用于推理：
+
+```python
+checkpoint = torch.load(
+    result['saved_files']['best'],
+    map_location='cpu',
+    weights_only=True,
+)
+loaded_config = checkpoint['feature_config']
+loaded_model = tools.SpectrumTransformer(
+    loaded_config,
+    **checkpoint['model_config'],
+)
+loaded_model.load_state_dict(checkpoint['model_state_dict'])
+loaded_model.eval()
+```
+
+加载后继续使用 checkpoint 自带的 config 组批和 Fourier 编码。`best.pt` 不携带其他轮次的优化器状态；不能把它的模型与 `last.pt` 的优化器状态混用。
+
+新增结果字段：`epochs_completed` 是实际完成轮数；`stopped_early` 表示确实提前结束；`stop_reason` 为 `early_stopping` 或 `max_epochs`；`run_dir` 是此次实验目录；`saved_files` 是各文件的绝对路径。未开启保存时，`run_dir=None`、`saved_files={}`。如果恰好在最大轮数达到早停阈值，停止原因仍为 `max_epochs`，不算提前结束。
+
+如果只检查输入编码和输出形状，而不训练：
+
+```python
+batch = next(tools.iter_dataframe_batches(
+    prepared['train_source'], config,
+    df_index=prepared['train_index'], batch_size=32,
+))
+encoder = tools.SpectrumFourierEncoder(config).to(model.device)
+model.eval()
+with torch.no_grad():
+    encoded = encoder(batch)
+    logits = model(encoded)
+print(encoded['peak_features'].shape)  # [B, L, 129]，默认配置
+print(encoded['condition_features'].shape)
+print(logits.shape)                   # [B, 2048]
+print(encoded['targets'].shape)       # [B, 2048]
+```
+
+## 旧接口与本地归档
+
+旧版 `cleaning.py` 和 `spectrum_training_data.py` 的原样存档仍保留在 `Scripts/tools/past_versions/`，该目录由 `.gitignore` 排除。当前活跃的 `Scripts/tools/cleaning.py` 来自原八库模块 `all_libs_cleaning.py` 的改名，不是恢复旧版代码。`prepare_spectrum_training` 及其专用辅助函数已独立到 `Scripts/tools/spectrum_preparation.py`；包级调用 `tools.prepare_spectrum_training(...)` 保持不变。原 `all_libs_cleaning` 模块名不再提供，直接导入该模块的代码需改为 `tools.cleaning`，直接导入准备函数则改为 `tools.spectrum_preparation`。活跃代码不导入归档；归档不是兼容包，不保证原相对导入可直接运行。Git 的既有历史不变，归档副本继续只作本地存档。本次操作不提交或暂存 Git 变更。
+
+旧的两库清洗、分组/标签回填、分箱输入，以及 `iter_spectra`、`iter_spectra_batches`、`validate_spectra`、`prepare_all_libs_training` 等公共入口已移除。训练准备只接受两个 DataFrame；不再接受 `train_path`、`val_path`、`read_batch_size`。训练与验证也不再接受 `read_batch_size`、`shuffle_buffer_size`。`fit_feature_config` 同样只接受训练 DataFrame。
+
+按用户要求，**没有修改或执行 Notebook**：
+
+- `Scripts/cleaning.ipynb` 已使用八库新清洗流程，保留用户现有内容。
+- 当前训练 Notebook 的调用可参照上面的 `prepare_spectrum_training(df_train, df_test)` + 新版模型构造 + `fit_spectrum_transformer` 示例，由使用者手动更新。
+- 归档 Notebook 中旧规范化、指纹回填、分箱及流式读取调用不再适用，应参照本文新流程迁移后再运行。
+
+Notebook 中已导入的旧模块可能仍驻留在内核内存中。保存需要保留的结果后，重启内核再导入新版 tools；仅 reload 包入口不能保证清除全部旧子模块。
+
+## 测试
+
+在项目根目录执行：
+
+```powershell
+.\.venv\Scripts\python.exe -B -m unittest discover -s Scripts/tools/tests -v
+```
+
+当前活跃测试覆盖八库清洗、规范化、打包指纹、结构划分、完整 Parquet 读入与解包往返、DataFrame 审计与采样、候选排序、模型和训练集成。只使用合成小数据；CPU/CUDA 模型测试中的少量优化步骤不使用正式数据。旧 Parquet 流式缓存专属测试保存在被忽略的 `past_versions/tests`，不参与当前发现。
+
+当前 `.gitignore` 将 `tests/` 和 `past_versions/` 设为本地忽略目录；这些测试可在本地运行。本次没有修改忽略规则，也不会自动暂存测试或其他文件。

@@ -13,7 +13,7 @@ class MassCandidatePool:
     Parameters
     ----------
     frame : pandas.DataFrame
-        One row per (canonicalized_inchikey14, fingerprint, exact_mass), with
+        One row per (canonicalize_inchikey14, fingerprint, exact_mass), with
         exact_mass and split ('train' or 'val'). Structure keys may repeat.
         Additional descriptive columns are retained. Candidate IDs identify
         variants by positional row index, not distinct ranked structures.
@@ -29,10 +29,10 @@ class MassCandidatePool:
     """
 
     def __init__(self, frame: pd.DataFrame, packed_fingerprints):
-        required = {"canonicalized_inchikey14", "exact_mass", "split"}
+        required = {"canonicalize_inchikey14", "exact_mass", "split"}
         if not isinstance(frame, pd.DataFrame) or not required.issubset(frame.columns):
             raise ValueError("Candidate frame requires structure keys, exact_mass and split.")
-        keys = frame["canonicalized_inchikey14"].tolist()
+        keys = frame["canonicalize_inchikey14"].tolist()
         if (
             any(not isinstance(key, str) or not key or key != key.strip() for key in keys)
             or not frame["split"].isin(["train", "val"]).all()

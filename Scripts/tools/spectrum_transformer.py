@@ -7,7 +7,7 @@ from numbers import Real
 import torch
 from torch import nn
 
-from .cleaning import (
+from .spectrum_inputs import (
     _spectrum_config_signature,
     _validate_spectrum_metadata_config,
 )
@@ -19,7 +19,7 @@ class SpectrumTransformer(nn.Module):
     Parameters
     ----------
     config : dict
-        Version-3 feature configuration used by SpectrumFourierEncoder.
+        Version-4 feature configuration used by SpectrumFourierEncoder.
         Input widths are inferred from its Fourier periods and metadata
         dimensions. With the default periods, peaks have 129 features;
         conditions have 64 + metadata_dim features. The configuration is

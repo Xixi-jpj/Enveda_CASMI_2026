@@ -1,2221 +1,1566 @@
-import pandas as pd
-import numpy as np
+"""Clean spectra, canonicalize structures and build packed fingerprint labels."""
 
-from collections.abc import Iterator, Sequence
-import hashlib
-import json
+from collections import Counter
+from functools import lru_cache
 from numbers import Integral, Real
-from pathlib import Path
-from tqdm.auto import tqdm
+import re
+
+import numpy as np
+import pandas as pd
 from rdkit import Chem, rdBase
-from rdkit.Chem import rdFingerprintGenerator
+from rdkit.Chem import rdFingerprintGenerator, rdMolDescriptors
 from rdkit.Chem.MolStandardize import rdMolStandardize
+from tqdm.auto import tqdm
+
+from .spectrum_mass import ELECTRON_MASS_DA, _atomic_masses
 
 
-def clean_enveda_pluskal_data(
+_MISSING_ADDUCT_TEXT = frozenset({"", "none", "null", "nan", "na", "n/a", "unknown", "-"})
+_ADDUCT_SIGN_TRANSLATION = str.maketrans({
+    "\u2212": "-", "\u2010": "-", "\u2011": "-", "\u2012": "-",
+    "\u2013": "-", "\u2014": "-", "\ufe63": "-", "\uff0d": "-",
+    "\uff0b": "+",
+})
+_ADDUCT_PATTERN = re.compile(
+    r"\[(?P<multimer>[1-9][0-9]*)?M(?P<terms>(?:[+-][A-Za-z0-9]+)*)\]"
+    r"(?P<charge>[1-9][0-9]*)?(?P<sign>[+-])"
+)
+_ADDUCT_TERM_PATTERN = re.compile(r"([+-])([A-Za-z0-9]+)")
+_ADDUCT_FORMULA_TERM_PATTERN = re.compile(r"([1-9][0-9]*)?([A-Za-z][A-Za-z0-9]*)")
+_ADDUCT_ATOM_PATTERN = re.compile(r"([A-Z][a-z]?)([1-9][0-9]*)?")
+
+
+@lru_cache(maxsize=1)
+def _adduct_element_symbols() -> frozenset[str]:
+    """Read valid element symbols without asking RDKit to parse unknown names."""
+    table = Chem.GetPeriodicTable()
+    return frozenset(table.GetElementSymbol(number) for number in range(1, 119))
+
+
+def _normalize_adduct_text(adduct: str) -> str:
+    """Remove whitespace and normalize sign glyphs without changing element case."""
+    if not isinstance(adduct, str):
+        raise ValueError("adduct must be a string or a missing scalar.")
+    return re.sub(r"\s+", "", adduct.translate(_ADDUCT_SIGN_TRANSLATION))
+
+
+def _parse_adduct_signature(adduct: str) -> tuple[int, int, tuple[tuple[str, int], ...]]:
+    """Return molecule count, signed charge and signed element-count changes.
+
+    Explicit '[nM+formula-formula]z+' and negative-charge notation is accepted.
+    Formula coefficients and atom counts are combined before cancellation of
+    gains and losses. The signature preserves charge and molecule count;
+    equality of floating-point mass alone never defines an equivalent adduct.
+    Leading numbers on terms mean formula multipliers, not isotope labels.
+    Unknown symbols, isotope brackets, radical markers and aliases are rejected.
+    """
+    text = _normalize_adduct_text(adduct)
+    match = _ADDUCT_PATTERN.fullmatch(text)
+    if match is None:
+        raise ValueError(f"Unsupported or ambiguous adduct notation: {adduct!r}.")
+    multimer = int(match.group("multimer") or "1")
+    charge = int(match.group("charge") or "1")
+    if match.group("sign") == "-":
+        charge = -charge
+
+    elements = _adduct_element_symbols()
+    delta = Counter()
+    for sign, term in _ADDUCT_TERM_PATTERN.findall(match.group("terms")):
+        parsed = _ADDUCT_FORMULA_TERM_PATTERN.fullmatch(term)
+        if parsed is None:
+            raise ValueError(f"Unsupported adduct term: {term!r}.")
+        multiplier_text, formula = parsed.groups()
+        if formula == "Ac":
+            raise ValueError("The adduct term 'Ac' is ambiguous and needs an explicit elemental formula.")
+        multiplier = int(multiplier_text or "1") * (1 if sign == "+" else -1)
+        position = 0
+        for atom in _ADDUCT_ATOM_PATTERN.finditer(formula):
+            if atom.start() != position:
+                raise ValueError(f"Unsupported elemental formula in adduct: {formula!r}.")
+            symbol, count_text = atom.groups()
+            if symbol not in elements:
+                raise ValueError(f"Unknown element {symbol!r} in adduct formula {formula!r}.")
+            delta[symbol] += multiplier * int(count_text or "1")
+            position = atom.end()
+        if position != len(formula) or position == 0:
+            raise ValueError(f"Unsupported elemental formula in adduct: {formula!r}.")
+
+    return multimer, charge, tuple(sorted((symbol, count) for symbol, count in delta.items() if count))
+
+
+def _hill_formula(counts: dict[str, int]) -> str:
+    """Render positive elemental counts in Hill order, omitting counts of one."""
+    symbols = sorted(counts)
+    if "C" in counts:
+        symbols = ["C"] + (["H"] if "H" in counts else []) + [
+            symbol for symbol in symbols if symbol not in {"C", "H"}
+        ]
+    return "".join(symbol + (str(counts[symbol]) if counts[symbol] != 1 else "") for symbol in symbols)
+
+
+@lru_cache(maxsize=1)
+def _preferred_adduct_spellings() -> dict[tuple, str]:
+    """Keep established spellings for common ions and water-loss annotations."""
+    preferred = [
+        "[2M+C2H4O2-H]-", "[2M+CH2O2-H]-", "[2M+H]+", "[2M+Na]+", "[2M-H]-",
+        "[M+Br]-", "[M+C2H4O2-H]-", "[M+CH2O2-H]-", "[M+Cl]-",
+        "[M+H]+", "[M+K]+", "[M+NH4]+", "[M+Na]+",
+        "[M-2H2O+H]+", "[M-H2O+H]+", "[M-H2O]+", "[M-H]-", "[M]+", "[M]-",
+        "[M+2H]2+", "[M+3H]3+", "[M-2H]2-", "[M-3H]3-",
+        "[M+2Na]2+", "[M+3Na]3+", "[M+H+Na]2+", "[M+2H+Na]3+", "[M+H+2Na]3+",
+        "[M+2K]2+", "[M+3K]3+", "[M+H+K]2+", "[M+2NH4]2+", "[M+3NH4]3+",
+    ]
+    preferred.extend(f"[M-{count}H2O+H]+" for count in range(3, 6))
+    spellings = {}
+    for adduct in preferred:
+        spellings.setdefault(_parse_adduct_signature(adduct), adduct)
+    return spellings
+
+
+@lru_cache(maxsize=4096)
+def _canonicalize_adduct_text(adduct: str) -> str | None:
+    """Cache deterministic normalization for repeated source-library spellings."""
+    text = _normalize_adduct_text(adduct)
+    if text.lower() in _MISSING_ADDUCT_TEXT:
+        return None
+    signature = _parse_adduct_signature(text)
+    preferred = _preferred_adduct_spellings().get(signature)
+    if preferred is not None:
+        return preferred
+    multimer, charge, delta = signature
+    gains = {symbol: count for symbol, count in delta if count > 0}
+    losses = {symbol: -count for symbol, count in delta if count < 0}
+    molecule = (str(multimer) if multimer != 1 else "") + "M"
+    terms = ("+" + _hill_formula(gains) if gains else "")
+    terms += "-" + _hill_formula(losses) if losses else ""
+    charge_text = str(abs(charge)) if abs(charge) != 1 else ""
+    return f"[{molecule}{terms}]{charge_text}{'+' if charge > 0 else '-'}"
+
+
+def _canonicalize_adduct(value) -> str | None:
+    """Normalize equivalent explicit adducts, returning None for missing values.
+
+    Invalid or ambiguous nonmissing values raise ValueError so the caller can
+    record them without guessing a charge, composition or ionization mode.
+    Equivalent net elemental changes share a spelling, while the original
+    annotation should remain available in a separate provenance column.
+    """
+    if isinstance(value, str):
+        return _canonicalize_adduct_text(value)
+    if pd.api.types.is_scalar(value) and pd.isna(value):
+        return None
+    raise ValueError("adduct must be a string or a missing scalar.")
+
+
+TARGET_LIBRARIES = (
+    "enveda-180", "pluskal_ms2", "riken", "gnps", "massbank", "mona",
+    "spectraverse", "msdial",
+)
+_ISSUE_COLUMNS = [
+    "row_position", "row_index", "ingest_lib", "field", "issue_code",
+    "severity", "action", "message",
+]
+
+
+def _missing_metadata(value) -> bool:
+    """Recognize missing scalars without treating numeric zero as missing."""
+    if isinstance(value, str):
+        return value.strip().lower() in _MISSING_ADDUCT_TEXT
+    return bool(pd.api.types.is_scalar(value) and pd.isna(value))
+
+
+@lru_cache(maxsize=512)
+def _instrument_flags(text: str) -> tuple[str | None, bool, bool]:
+    """Return exclusion reason, low-resolution evidence and recognized status."""
+    upper = text.upper().strip()
+    compact = re.sub(r"[^A-Z0-9]", "", upper)
+    for name in ("MALDI", "FAB", "APCI", "APPI"):
+        if name in compact:
+            return name, False, True
+    if "INSOURCECID" in compact:
+        return "in source CID", False, True
+    if re.search(r"(?:^|[^A-Z])EI(?:$|[^A-Z])", upper) or compact.startswith("GCEI"):
+        return "EI", False, True
+
+    # Hybrid analyzers must be checked before ion-trap substrings.
+    if any(token in compact for token in (
+        "ORBITRAP", "QEXACTIVE", "QEHF", "TOF", "ITFT", "QITFT", "QFT",
+        "HYBRIDFT", "HRMS", "FTICR", "SYNAPT", "IMPACTHD",
+    )) or re.search(r"(?:^|[^A-Z])FT(?:$|[^A-Z])", upper):
+        return None, False, True
+    if any(token in compact for token in ("IONTRAP", "QQQ", "QIT", "LTQ", "QUADRUPOLE")) or compact in {
+        "IT", "LIT", "QQ", "Q", "ESIIT", "LCESIIT", "ESIQQ", "LCESIQQ", "LCESIQ",
+    }:
+        return None, True, True
+    if re.search(r"(?:^|[^A-Z])(?:NANO)?ESI(?:$|[^A-Z])", upper):
+        return None, False, True
+    return None, False, False
+
+
+def _object_values(values: list) -> np.ndarray:
+    """Build a one-dimensional object column, including equal-length lists."""
+    output = np.empty(len(values), dtype=object)
+    for i, value in enumerate(values):
+        output[i] = value
+    return output
+
+
+_EXTRA_ADDUCT_SPELLINGS = (
+    "[M+H]+", "[M+NH4]+", "[M-H2O+H]+", "[M-2H2O+H]+", "[M+Na]+",
+    "[M+K]+", "[M-H]-", "[M-H2O-H]-", "[M+CH2O2-H]-", "[M+Cl]-",
+)
+
+
+@lru_cache(maxsize=1)
+def _extra_adduct_spellings() -> dict[tuple, str]:
+    """Map the ten requested elemental signatures to their exact spellings."""
+    return {_parse_adduct_signature(value): value for value in _EXTRA_ADDUCT_SPELLINGS}
+
+
+@lru_cache(maxsize=4096)
+def _extra_adduct_info(adduct: str) -> tuple[tuple[str, ...], str]:
+    """Classify excluded ions and rename only the ten requested signatures."""
+    signature = _parse_adduct_signature(adduct)
+    multimer, charge, delta = signature
+    reasons = []
+    if abs(charge) > 1:
+        reasons.append("multicharged_adduct")
+    if multimer > 1:
+        reasons.append("multimer_adduct")
+    if multimer == 1 and abs(charge) == 1 and not delta:
+        reasons.append("bare_molecular_ion")
+    return tuple(reasons), _extra_adduct_spellings().get(signature, adduct)
+
+
+@lru_cache(maxsize=512)
+def _extra_has_ion_trap(instrument: str) -> bool:
+    """Recognize explicit trap names without treating every Orbitrap as a trap."""
+    upper = instrument.upper()
+    compact = re.sub(r"[^A-Z0-9]", "", upper)
+    return (
+        any(token in compact for token in ("ITFT", "ITTOF", "LTQ", "IONTRAP"))
+        or re.search(r"(?<![A-Z])(?:QIT|LIT|IT)(?![A-Z])", upper) is not None
+        or compact in {"ESIIT", "LCESIIT", "ESIQIT", "LCESIQIT", "ESILIT", "LCESILIT"}
+    )
+
+
+@lru_cache(maxsize=8192)
+def _extra_collision_rule(instrument: str, original: str) -> tuple[str, bool]:
+    """Apply explicit HCD, explicit CID, then instrument-name precedence."""
+    has_trap = _extra_has_ion_trap(instrument)
+    upper = original.upper()
+    has_hcd = re.search(r"(?<![A-Z])HCD(?![A-Z])", upper) is not None
+    has_cid = re.search(r"(?<![A-Z])CID(?![A-Z])", upper) is not None
+    if has_hcd:
+        return "explicit_hcd", has_trap or has_cid
+    if has_cid:
+        return "explicit_cid", False
+    return ("ion_trap" if has_trap else "keep"), False
+
+
+def clean_all_libs_data(
     df_spectra: pd.DataFrame,
     *,
     relative_intensity_floor: float | None = 0.001,
-    minimum_base_peak: float | None = 1000,
     maximum_mz_above_precursor: float | None = 2,
     minimum_peak_count: int | None = 5,
-) -> tuple[pd.DataFrame, list[str]]:
-    """Filter enveda-180 and pluskal_ms2 spectra and their fragment peaks.
-
-    Identify each spectrum's source using 'ingest_lib'. Apply the
-    base-peak filter only to enveda-180 spectra; pluskal_ms2 spectra
-    skip this step because their base_peak_intensity values are NaN
-    in the source data. Then apply relative-intensity, precursor-m/z, and
-    minimum peak-count filters to both libraries, in that order.
-    None disables a filter; zero remains a valid threshold.
-    All threshold boundaries are inclusive.
+    maximum_peak_count: int | None = 127,
+    renormalize: bool = True,
+    unknown_instrument_policy: str = "keep",
+    invalid_peak_policy: str = "drop_spectrum",
+    unknown_adduct_policy: str = "drop",
+    adduct_mode_conflict_policy: str = "drop",
+    gnps_untrusted_base_peaks: tuple[float, ...] | None = (1, 100, 999, 1000),
+    show_progress: bool = False,
+) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
+    """Clean peaks and metadata for the eight selected training libraries.
 
     Parameters
     ----------
     df_spectra : pandas.DataFrame
-        One spectrum per row. Requires 'ingest_lib', whose values must
-        be 'enveda-180' or 'pluskal_ms2', with no missing values.
-        Either library alone or a mixture is accepted.
-        Also requires 'ms2_mzs' and
-        'ms2_normalized_intensities', containing paired 1-D numeric
-        arrays. Intensities are expected to be normalized to an
-        original maximum of 1. If present, 'ms2_intensities' must
-        align with these arrays and is filtered alongside them.
+        One spectrum per row. Requires ingest_lib, ms2_mzs, and
+        ms2_normalized_intensities. Optional ms2_intensities must align with
+        peaks. Structure, formula, and molecular-mass fields are not required
+        or inspected, and no molecular-mass column is added.
+        Other columns, saved row labels, and retained row order are preserved.
     relative_intensity_floor : float or None, default 0.001
-        Minimum normalized intensity to retain, in [0, 1].
-        The default corresponds to 0.1% of the original base peak.
-    minimum_base_peak : float or None, default 1000
-        Nonnegative minimum original base-peak intensity for enveda-180.
-        Requires 'base_peak_intensity' only when enabled and at least
-        one enveda-180 spectrum is present. Missing enveda-180 values
-        do not pass this filter. pluskal_ms2 values are ignored,
-        including missing values; a pluskal_ms2-only input may omit
-        the column entirely.
+        Keep intensities at least this fraction of the original spectrum's
+        maximum, before either peak filter or renormalization. Values must
+        be in [0, 1]. None disables the filter.
     maximum_mz_above_precursor : float or None, default 2
-        Nonnegative margin above precursor_mz, in m/z units.
-        Requires finite numeric 'precursor_mz' values when enabled.
+        Keep m/z <= precursor_mz + this nonnegative margin. None disables
+        the filter. An invalid or missing precursor skips only this filter
+        and is recorded; precursor_mz itself is never repaired or inferred.
     minimum_peak_count : int or None, default 5
-        Nonnegative minimum number of peaks after peak filtering.
+        Minimum retained peaks after all filters and the peak cap. None
+        disables this count threshold; an empty spectrum is always removed.
+    maximum_peak_count : int or None, default 127
+        Keep at most this many strongest surviving peaks. Ties favor original
+        peak positions. Retained peaks stay in their original order. None
+        disables the cap. Peak-count parameters must be positive integers.
+    renormalize : bool, default True
+        Divide surviving ms2_normalized_intensities by their maximum after
+        peak filtering and capping, so the largest retained value is 1.
+        A surviving spectrum with zero maximum is removed and recorded.
+        False preserves the retained normalized-intensity values. Raw
+        ms2_intensities are only filtered, and base_peak_intensity is never
+        recomputed from the surviving peaks.
+    unknown_instrument_policy : {'keep', 'drop'}, default 'keep'
+        Record missing or unrecognized instrument types and keep or remove
+        their spectra. Recognized analyzer-only names such as Orbitrap remain
+        usable. Explicit EI, FAB, MALDI, APCI, APPI and in-source CID are removed.
+    invalid_peak_policy : {'drop_spectrum', 'drop_peaks'}, default 'drop_spectrum'
+        Handle nonfinite/nonpositive m/z and nonfinite/negative intensities.
+        Array shape or length errors always remove the whole spectrum.
+    unknown_adduct_policy : {'drop', 'keep', 'missing'}, default 'drop'
+        Record unsupported adduct notation and remove the spectrum by
+        default. 'keep' retains its original value; 'missing' replaces it
+        with None. Missing input adducts remain missing. Explicit equivalent
+        adducts share a spelling, preserving multiplicity and signed charge.
+    adduct_mode_conflict_policy : {'keep', 'drop'}, default 'drop'
+        Record an explicit adduct charge conflicting with positive/negative
+        ionization_mode and keep or remove that spectrum. Neither input
+        annotation is corrected using the other one.
+    gnps_untrusted_base_peaks : tuple of float or None, default (1, 100, 999, 1000)
+        GNPS-only base-peak values to replace with NaN. None makes all GNPS
+        base peaks missing; an empty tuple retains all valid positive values.
+        No spectrum is removed merely because its base peak is missing/small.
+    show_progress : bool, default False
+        Display row-processing progress. Does not write logs or data files.
 
     Returns
     -------
     cleaned : pandas.DataFrame
-        Filtered table with updated peak arrays and 'num_peaks'.
-        Retains original row labels, row order, and retained peak order.
-        The input is not modified in place.
-    info_list : list[str]
-        Filtering messages, including input/output counts by library
-        and which library skips the base-peak filter. Global row
-        fractions refer to the original input; per-library row
-        fractions refer to the original input rows of that library.
-        Both peak-retention fractions use the peak count before any
-        peak filtering, across both libraries after the optional
-        enveda-180-only base-peak spectrum filter.
-        The m/z-filter fraction is therefore cumulative across both
-        peak filters, before the final minimum-peak-count filter.
-        Zero denominators are reported as N/A.
-
-    Raises
-    ------
-    TypeError
-        If a threshold has an invalid type.
-    ValueError
-        If 'ingest_lib' contains missing or unsupported values,
-        a threshold is invalid, paired arrays have invalid shapes,
-        or an enabled m/z filter encounters an invalid precursor m/z.
-    KeyError
-        If a required column is missing.
+        Updated peak arrays, num_peaks, adduct, collision_energy_ev and
+        base_peak_intensity, plus adduct_before_cleaning, is_low_resolution
+        and low_resolution_reasons. Missing/invalid collision energy and
+        missing/untrusted base peaks both use np.nan. Valid energies remain
+        lists. Original adduct_orig, structure and existing mass columns are
+        unchanged. The input is not modified.
+    df_issues : pandas.DataFrame
+        Row positions and original index labels with field, issue_code,
+        severity, action and message. Records exclusions and exceptional
+        metadata handling only for the eight requested libraries. Other
+        sources are silently skipped and counted only in info_list.
+        Ordinary missing energy/base peaks and routine
+        peak filtering are counted in info_list, without one issue per peak.
+    info_list : list of str
+        Input/output counts per source, peak-filter counts and metadata counts.
 
     Notes
     -----
-    Intensities are not renormalized. Original base_peak_intensity
-    values and other metadata are not recomputed. The precursor-m/z
-    cutoff may be unsuitable for multiply charged precursors.
+    Low-resolution flags are evidence, not measured resolving power: a known
+    low-resolution analyzer or all original valid m/z values on a 0.1-Da grid
+    sets the flag. High-resolution hybrids are not classified by 'IT' alone.
+    Low-resolution spectra are retained. No grouping, splitting,
+    structure parsing, mass calculation/filtering,
+    fingerprint generation or automatic saving is performed. Read the input
+    with pandas.read_parquet, then pass the resulting DataFrame here.
     """
-
-    def format_fraction(kept: int, total: int) -> str:
-        return f"{kept / total:.2%}" if total else "N/A (no input)"
-
-    # Validate filtering parameters.
-    thresholds = {
+    if not isinstance(df_spectra, pd.DataFrame):
+        raise TypeError("df_spectra must be a pandas DataFrame.")
+    if not df_spectra.columns.is_unique:
+        raise ValueError("DataFrame column names must be unique.")
+    for name, value in {
         "relative_intensity_floor": relative_intensity_floor,
-        "minimum_base_peak": minimum_base_peak,
         "maximum_mz_above_precursor": maximum_mz_above_precursor,
-    }
-
-    for name, value in thresholds.items():
+    }.items():
         if value is None:
             continue
         if isinstance(value, bool) or not isinstance(value, Real):
             raise TypeError(f"{name} must be a real number or None.")
         if not np.isfinite(value) or value < 0:
             raise ValueError(f"{name} must be finite and nonnegative.")
-
     if relative_intensity_floor is not None and relative_intensity_floor > 1:
         raise ValueError("relative_intensity_floor must be in [0, 1].")
+    for name, value in (("minimum_peak_count", minimum_peak_count), ("maximum_peak_count", maximum_peak_count)):
+        if value is not None:
+            if isinstance(value, bool) or not isinstance(value, Integral):
+                raise TypeError(f"{name} must be an integer or None.")
+            if value < 1:
+                raise ValueError(f"{name} must be positive.")
+    if minimum_peak_count is not None and maximum_peak_count is not None and maximum_peak_count < minimum_peak_count:
+        raise ValueError("maximum_peak_count must be at least minimum_peak_count.")
+    for name, value, allowed in (
+        ("unknown_instrument_policy", unknown_instrument_policy, {"keep", "drop"}),
+        ("invalid_peak_policy", invalid_peak_policy, {"drop_spectrum", "drop_peaks"}),
+        ("unknown_adduct_policy", unknown_adduct_policy, {"drop", "keep", "missing"}),
+        ("adduct_mode_conflict_policy", adduct_mode_conflict_policy, {"keep", "drop"}),
+    ):
+        if not isinstance(value, str) or value not in allowed:
+            raise ValueError(f"{name} must be one of {sorted(allowed)}.")
+    if not isinstance(show_progress, bool):
+        raise TypeError("show_progress must be a boolean.")
+    if not isinstance(renormalize, bool):
+        raise TypeError("renormalize must be a boolean.")
+    if gnps_untrusted_base_peaks is not None:
+        if not isinstance(gnps_untrusted_base_peaks, (tuple, list, set, frozenset, np.ndarray)):
+            raise TypeError("gnps_untrusted_base_peaks must be a numeric sequence or None.")
+        if any(isinstance(v, bool) or not isinstance(v, Real) or not np.isfinite(v) or v <= 0 for v in gnps_untrusted_base_peaks):
+            raise ValueError("Untrusted base-peak sentinels must be finite positive numbers.")
+        untrusted_base_peaks = set(gnps_untrusted_base_peaks)
 
-    if minimum_peak_count is not None:
-        if isinstance(minimum_peak_count, bool) or not isinstance(
-            minimum_peak_count, Integral
-        ):
-            raise TypeError("minimum_peak_count must be an integer or None.")
-        if minimum_peak_count < 0:
-            raise ValueError("minimum_peak_count must be nonnegative.")
-
-    # Identify sources before deciding whether base-peak metadata is required.
-    libraries = ("enveda-180", "pluskal_ms2")
-    if "ingest_lib" not in df_spectra.columns:
-        raise KeyError("Missing required columns: ['ingest_lib']")
-
-    sources = df_spectra["ingest_lib"]
-    unsupported_sources = ~sources.isin(libraries)
-    if unsupported_sources.any():
-        invalid = sources.loc[unsupported_sources].unique().tolist()
-        raise ValueError(
-            f"Unsupported or missing ingest_lib values: {invalid}. "
-            f"Expected one of {libraries}."
-        )
-
-    enveda_mask = sources.eq("enveda-180").to_numpy(dtype=bool)
-    initial_counts = {
-        library: int(sources.eq(library).sum()) for library in libraries
-    }
-
-    # Check the columns required by the enabled filters.
-    peak_columns = ["ms2_mzs", "ms2_normalized_intensities"]
-
-    if maximum_mz_above_precursor is not None:
-        peak_columns.append("precursor_mz")
-
-    has_raw_intensities = "ms2_intensities" in df_spectra.columns
-    if has_raw_intensities:
-        peak_columns.append("ms2_intensities")
-
-    required_columns = peak_columns.copy()
-    if minimum_base_peak is not None and initial_counts["enveda-180"]:
-        required_columns.append("base_peak_intensity")
-
-    missing = [name for name in required_columns if name not in df_spectra]
+    required = ["ingest_lib", "ms2_mzs", "ms2_normalized_intensities"]
+    missing = [column for column in required if column not in df_spectra]
     if missing:
         raise KeyError(f"Missing required columns: {missing}")
+    wanted = set(required) | {
+        "ms2_intensities", "instrument_type", "precursor_mz", "adduct", "ionization_mode",
+        "adduct_before_cleaning", "collision_energy_ev", "base_peak_intensity",
+    }
+    columns = [column for column in df_spectra if column in wanted]
+    has_raw = "ms2_intensities" in columns
+    issues, updates, retained_positions = [], [], []
+    counts = Counter()
 
-    initial_rows = len(df_spectra)
-    info_list = [f"Initial DataFrame shape: {df_spectra.shape}."]
-    info_list.append(
-        "Initial spectra by ingest_lib: "
-        + ", ".join(f"{library}={initial_counts[library]}" for library in libraries)
-        + "."
-    )
-    cleaned = df_spectra
+    def issue(position, label, source, field, code, action, message, severity="warning"):
+        issues.append(dict(zip(_ISSUE_COLUMNS, (
+            position, label, source, field, code, severity, action, message,
+        ))))
+        counts[code] += 1
 
-    # Only read and compare base-peak values for enveda-180 spectra.
-    # A positional mask preserves interleaved libraries and duplicate row labels.
-    if minimum_base_peak is not None:
-        enveda_count = initial_counts["enveda-180"]
-        if enveda_count:
-            keep_spectra = np.ones(initial_rows, dtype=bool)
-            keep_spectra[enveda_mask] = (
-                df_spectra.loc[enveda_mask, "base_peak_intensity"]
-                .ge(minimum_base_peak)
-                .fillna(False)
-                .to_numpy(dtype=bool)
-            )
-            cleaned = cleaned.loc[keep_spectra]
-            enveda_retained = int(np.count_nonzero(keep_spectra[enveda_mask]))
-            info_list.append(
-                "enveda-180: dropped spectra below minimum_base_peak "
-                f"({minimum_base_peak}) or with missing base_peak_intensity; "
-                f"retained {enveda_retained}/{enveda_count} "
-                f"({format_fraction(enveda_retained, enveda_count)} "
-                "of original enveda-180 spectra)."
-            )
-        else:
-            info_list.append(
-                "enveda-180: skipped minimum_base_peak filtering (no input spectra)."
-            )
-
-        info_list.append(
-            "pluskal_ms2: skipped minimum_base_peak filtering for "
-            f"{initial_counts['pluskal_ms2']} spectra; "
-            "base_peak_intensity is not used."
-        )
-        info_list.append(f"Current DataFrame shape: {cleaned.shape}.")
-        info_list.append(
-            "Fraction of original spectra retained: "
-            f"{format_fraction(len(cleaned), initial_rows)}"
-        )
-    else:
-        info_list.append("Base-peak filtering disabled (minimum_base_peak=None).")
-
-    # Copy before replacing columns, leaving the input unchanged.
-    cleaned = cleaned.copy()
-
-    new_mzs = []
-    new_intensities = []
-    new_raw_intensities = []
-
-    intensity_before = intensity_after = 0
-    mz_before = mz_after = 0
-
-    # Filter paired peak arrays with a shared mask.
-    for row in cleaned[peak_columns].itertuples():
-        mzs = np.asarray(row.ms2_mzs)
-        intensities = np.asarray(row.ms2_normalized_intensities)
-
-        if mzs.ndim != 1 or intensities.ndim != 1:
-            raise ValueError(f"Row {row.Index!r}: peak arrays must be 1-D.")
-
-        if mzs.shape != intensities.shape:
-            raise ValueError(
-                f"Row {row.Index!r}: peak arrays must have equal lengths."
-            )
-
-        if has_raw_intensities:
-            raw_intensities = np.asarray(row.ms2_intensities)
-            if raw_intensities.ndim != 1 or raw_intensities.shape != mzs.shape:
-                raise ValueError(
-                    f"Row {row.Index!r}: raw intensities must align with mzs."
-                )
-
-        keep = np.ones(len(mzs), dtype=bool)
-
+    rows = df_spectra[columns].itertuples(index=True, name=None)
+    for position, values in enumerate(tqdm(
+        rows, total=len(df_spectra), desc="Clean all libraries", unit="spectrum",
+        disable=not show_progress, leave=False,
+    )):
+        label, row = values[0], dict(zip(columns, values[1:]))
+        source = row["ingest_lib"]
+        if not isinstance(source, str) or source not in TARGET_LIBRARIES:
+            counts["excluded_source"] += 1
+            continue
+        instrument = row.get("instrument_type")
+        exclusion, instrument_low, known = _instrument_flags(instrument) if isinstance(instrument, str) and not _missing_metadata(instrument) else (None, False, False)
+        if exclusion:
+            issue(position, label, source, "instrument_type", "excluded_ionization", "drop_spectrum", f"Excluded instrument/fragmentation annotation: {instrument!r} ({exclusion}).", "info")
+            continue
+        if not known:
+            action = "keep_spectrum" if unknown_instrument_policy == "keep" else "drop_spectrum"
+            issue(position, label, source, "instrument_type", "unknown_instrument", action, f"Cannot classify instrument annotation: {instrument!r}.")
+            if unknown_instrument_policy == "drop":
+                continue
+        try:
+            mzs = np.asarray(row["ms2_mzs"], dtype=np.float64)
+            intensities = np.asarray(row["ms2_normalized_intensities"], dtype=np.float64)
+            raw = np.asarray(row["ms2_intensities"]) if has_raw else None
+            if mzs.ndim != 1 or intensities.shape != mzs.shape:
+                raise ValueError("m/z and normalized intensity arrays must be aligned 1-D arrays.")
+            if raw is not None and (raw.ndim != 1 or raw.shape != mzs.shape):
+                raise ValueError("Raw intensities must align with m/z and normalized intensities.")
+        except (TypeError, ValueError, OverflowError) as exc:
+            issue(position, label, source, "peaks", "invalid_peak_arrays", "drop_spectrum", str(exc), "error")
+            continue
+        valid = np.isfinite(mzs) & (mzs > 0) & np.isfinite(intensities) & (intensities >= 0)
+        if not valid.all():
+            drop = invalid_peak_policy == "drop_spectrum"
+            issue(position, label, source, "peaks", "invalid_peak_values", "drop_spectrum" if drop else "drop_peaks", f"Found {int((~valid).sum())} invalid peak pairs.", "error" if drop else "warning")
+            if drop:
+                continue
+        if not valid.any() or not (intensities[valid] > 0).any():
+            issue(position, label, source, "peaks", "no_positive_intensity", "drop_spectrum", "No valid peak has positive intensity.", "error")
+            continue
+        original_maximum = float(intensities[valid].max())
+        low_reasons = []
+        if instrument_low:
+            low_reasons.append(f"instrument_type:{instrument}")
+        # Assess the input precision before filtering/capping can change it.
+        if np.all(np.abs(mzs[valid] - np.round(mzs[valid], decimals=1)) <= 1e-8):
+            low_reasons.append("mz_on_0.1_Da_grid")
+        keep = valid.copy()
+        counts["peaks_before_filtering"] += len(mzs)
         if relative_intensity_floor is not None:
-            intensity_before += len(mzs)
-            keep &= intensities >= relative_intensity_floor
-            intensity_after += int(np.count_nonzero(keep))
-
+            keep &= intensities >= relative_intensity_floor * original_maximum
+        counts["peaks_after_intensity_filter"] += int(keep.sum())
         if maximum_mz_above_precursor is not None:
-            precursor_mz = row.precursor_mz
-
-            if (
-                isinstance(precursor_mz, bool)
-                or not isinstance(precursor_mz, Real)
-                or not np.isfinite(precursor_mz)
-            ):
-                raise ValueError(
-                    f"Row {row.Index!r}: precursor_mz must be a finite number."
-                )
-
-            mz_before += int(np.count_nonzero(keep))
-            keep &= mzs <= precursor_mz + maximum_mz_above_precursor
-            mz_after += int(np.count_nonzero(keep))
-
-        new_mzs.append(mzs[keep])
-        new_intensities.append(intensities[keep])
-
-        if has_raw_intensities:
-            new_raw_intensities.append(raw_intensities[keep])
-
-    # Replace peak arrays and always recompute peak counts.
-    cleaned["ms2_mzs"] = pd.Series(
-        new_mzs, index=cleaned.index, dtype=object
-    )
-    cleaned["ms2_normalized_intensities"] = pd.Series(
-        new_intensities, index=cleaned.index, dtype=object
-    )
-
-    if has_raw_intensities:
-        cleaned["ms2_intensities"] = pd.Series(
-            new_raw_intensities, index=cleaned.index, dtype=object
-        )
-
-    cleaned["num_peaks"] = np.array(
-        [len(mzs) for mzs in new_mzs], dtype=int
-    )
-
-    # Report peak-retention fractions.
-    if relative_intensity_floor is not None:
-        info_list.append("Dropped peaks below relative_intensity_floor.")
-        info_list.append(
-            "Fraction of peaks retained in intensity filtering: "
-            f"{format_fraction(intensity_after, intensity_before)}"
-        )
-
-    if maximum_mz_above_precursor is not None:
-        # Use the peak count before either peak filter as the denominator.
-        cumulative_denominator = (
-            intensity_before
-            if relative_intensity_floor is not None
-            else mz_before
-        )
-
-        info_list.append("Dropped peaks above the precursor m/z cutoff.")
-        info_list.append(
-            "Fraction of peaks retained in m/z filtering: "
-            f"{format_fraction(mz_after, cumulative_denominator)}"
-        )
-
-    # Filter entire spectra by their remaining peak counts.
-    if minimum_peak_count is not None:
-        cleaned = cleaned.loc[cleaned["num_peaks"] >= minimum_peak_count]
-        info_list.append("Dropped spectra below minimum_peak_count.")
-        info_list.append(
-            "Fraction of original spectra retained: "
-            f"{format_fraction(len(cleaned), initial_rows)}"
-        )
-
-    info_list.append(f"Final DataFrame shape: {cleaned.shape}.")
-    for library in libraries:
-        retained = int(cleaned["ingest_lib"].eq(library).sum())
-        original = initial_counts[library]
-        info_list.append(
-            f"Final spectra for {library}: {retained}/{original} retained "
-            f"({format_fraction(retained, original)} of original {library} spectra)."
-        )
-
-    return cleaned, info_list
-
-
-def group_spectra_by_structure(df_spectra: pd.DataFrame) -> pd.DataFrame:
-    """Summarize spectra and precursor m/z spread by structure and adduct.
-
-    Parameters
-    ----------
-    df_spectra : pandas.DataFrame
-        One spectrum per row. Requires 'inchikey14', 'adduct', and
-        'precursor_mz', with no missing values in these columns.
-        Precursor m/z values must be finite, positive real numbers.
-        Spectrum identifiers are taken from the input index, not row
-        positions.
-
-    Returns
-    -------
-    grouped : pandas.DataFrame
-        One row per distinct (inchikey14, adduct) pair, with
-        columns in this order:
-
-        * 'inchikey14': the structure identifier.
-        * 'adduct': the adduct annotation for this group.
-        * 'precursor_mz': a list of distinct m/z values, sorted ascending.
-        * 'spectrum_indices': a list of original input index labels.
-        * 'num_spectra': the number of input rows in this group.
-        * 'precursor_mz_range_ppm': the group's relative m/z range,
-          calculated as (max - min) / ((max + min) / 2) * 1e6.
-          A group containing only one distinct m/z has a range of 0.
-
-        Groups follow their first appearance in the input. Index lists
-        preserve input row order and duplicate labels; MultiIndex labels
-        are stored as tuples. The result has a new RangeIndex. Empty
-        input returns the same six columns with zero rows.
-
-    Raises
-    ------
-    KeyError
-        If a required column is missing.
-    ValueError
-        If a required column contains missing values, or a precursor
-        m/z is not a finite, positive real number (booleans are rejected).
-
-    Notes
-    -----
-    Different adducts of the same structure remain separate. Precursor
-    m/z deduplication uses exact equality, without rounding or tolerance.
-    The sorted, deduplicated m/z list does not correspond one-to-one to
-    spectrum_indices. num_spectra counts all spectra, not unique m/z
-    values or unique index labels. The ppm range uses the midpoint of
-    the two endpoints as its reference; it is not an error against a
-    theoretical precursor mass or a measurement of instrument accuracy.
-    Only metadata and index labels are processed; peak arrays are not
-    copied or merged, and the input is not modified.
-    """
-    group_columns = ["inchikey14", "adduct"]
-    required_columns = [*group_columns, "precursor_mz"]
-    missing = [name for name in required_columns if name not in df_spectra.columns]
-    if missing:
-        raise KeyError(f"Missing required columns: {missing}")
-
-    missing_values = [
-        name for name in required_columns if df_spectra[name].isna().any()
-    ]
-    if missing_values:
-        raise ValueError(f"Required columns contain missing values: {missing_values}")
-
-    mz_values = df_spectra["precursor_mz"]
-    real_numeric_dtype = (
-        pd.api.types.is_numeric_dtype(mz_values.dtype)
-        and not pd.api.types.is_bool_dtype(mz_values.dtype)
-        and not pd.api.types.is_complex_dtype(mz_values.dtype)
-    )
-    if not real_numeric_dtype and any(
-        isinstance(value, (bool, np.bool_)) or not isinstance(value, Real)
-        for value in mz_values
-    ):
-        raise ValueError("precursor_mz must contain finite, positive real numbers.")
-
-    numeric_mzs = mz_values.to_numpy(dtype=float)
-    if not np.all(np.isfinite(numeric_mzs) & (numeric_mzs > 0)):
-        raise ValueError("precursor_mz must contain finite, positive real numbers.")
-
-    # Reset only the small working table, avoiding index/column name ambiguity.
-    working = df_spectra.loc[:, required_columns].reset_index(drop=True).copy()
-    working["spectrum_indices"] = pd.Series(df_spectra.index.tolist(), dtype=object)
-
-    grouped = working.groupby(
-        group_columns, sort=False, observed=True, as_index=False
-    ).agg(
-        precursor_mz=("precursor_mz", lambda values: sorted(values.unique().tolist())),
-        spectrum_indices=("spectrum_indices", list),
-        num_spectra=("spectrum_indices", "size"),
-    )
-    grouped["precursor_mz"] = grouped["precursor_mz"].astype(object)
-    grouped["spectrum_indices"] = grouped["spectrum_indices"].astype(object)
-    grouped["num_spectra"] = grouped["num_spectra"].astype(np.int64)
-
-    mz_min = grouped["precursor_mz"].map(lambda values: values[0]).astype(float)
-    mz_max = grouped["precursor_mz"].map(lambda values: values[-1]).astype(float)
-    mz_range = mz_max - mz_min
-    # Scale by max so the midpoint cannot overflow or underflow.
-    relative_midpoint = 0.5 + 0.5 * (mz_min / mz_max)
-    grouped["precursor_mz_range_ppm"] = (mz_range / mz_max) / relative_midpoint * 1e6
-
-    return grouped
-
-
-def canonicalize_smiles(df_spectra: pd.DataFrame) -> pd.DataFrame:
-    """Canonicalize SMILES by tautomer while retaining spectrum indices.
-
-    Process each distinct input SMILES once. Enumerate its tautomers,
-    select the canonical tautomer, remove stereochemistry, and generate
-    canonical SMILES and the first block of its InChIKey. Incomplete
-    enumeration is reported for review without emitting a canonical
-    structure. Requires RDKit 2026.03.3.
-
-    Parameters
-    ----------
-    df_spectra : pandas.DataFrame
-        One spectrum per row. Requires 'normalized_smiles', containing
-        hashable scalar values, normally nonempty SMILES strings.
-        Missing values, non-string scalars, and invalid SMILES are
-        retained as failed groups. Spectrum identifiers are taken
-        from the input index, not row positions. Other columns are
-        ignored.
-
-    Returns
-    -------
-    canonicalized : pandas.DataFrame
-        One row per distinct original 'normalized_smiles' value, with
-        columns in this order:
-
-        * 'normalized_smiles': the original grouping value. Missing
-          values are combined into one missing-value group.
-        * 'indices': a list of original input index labels.
-        * 'canonicalized_smiles': canonical tautomer SMILES with
-          stereochemistry removed; missing unless status is 'ok'.
-        * 'canonicalized_inchikey14': the first 14-character InChIKey
-          block of that structure; missing unless status is 'ok'.
-        * 'status': 'ok' on success, 'failed' on an input or processing
-          error, or 'needs_review' when enumeration is incomplete.
-        * 'stage': the stage at which processing failed or stopped;
-          None on success. Stages are 'input', 'parse',
-          'tautomer_enumeration', 'canonical_selection', 'remove_stereo',
-          'smiles_output', and 'inchikey_output'.
-        * 'tautomer_status': RDKit's enumeration status as a string,
-          or missing if enumeration did not return a result.
-        * 'num_tautomers': the number of enumerated tautomers, including
-          partial results. Uses nullable Int64; missing if unavailable.
-        * 'error': the exception type and message for failed groups,
-          an explanation for incomplete enumeration, or None on success.
-
-        Groups follow their first appearance in the input. Index lists
-        preserve input row order and duplicate labels; MultiIndex labels
-        are stored as tuples. Unused categorical levels are ignored.
-        The result has a new RangeIndex. Empty input returns the same
-        nine columns with zero rows.
-
-    Raises
-    ------
-    KeyError
-        If 'normalized_smiles' is missing.
-    RuntimeError
-        If the installed RDKit version is not 2026.03.3.
-    TypeError
-        If input values are unhashable and cannot be grouped.
-
-    Notes
-    -----
-    Uses RDKit's default tautomer rules and enumeration limits, with
-    stereo reassignment disabled during enumeration. Stereochemistry
-    is removed after canonical tautomer selection. Isomeric SMILES
-    preserves any remaining isotope labels; the default enumeration
-    rules can remove isotopic hydrogens at tautomeric centers. No
-    explicit salt stripping, largest-fragment selection, or charge
-    neutralization is performed.
-
-    Grouping uses the original values without trimming whitespace or
-    canonicalizing them first. Different input strings that produce
-    the same canonical structure remain separate output rows.
-    ValueError and RuntimeError during per-group processing are recorded;
-    grouping errors and other unexpected exceptions propagate.
-    RDKit log messages are temporarily suppressed during processing,
-    and tqdm displays progress over input groups. The input is not
-    modified, and no spectrum rows are dropped from the index lists.
-    """
-    # Validate the required column and pinned RDKit version.
-    if "normalized_smiles" not in df_spectra.columns:
-        raise KeyError("Missing required columns: ['normalized_smiles']")
-
-    if rdBase.rdkitVersion != "2026.03.3":
-        raise RuntimeError(
-            "RDKit 2026.03.3 is required; "
-            f"found {rdBase.rdkitVersion}."
-        )
-
-    # Group raw SMILES while preserving index labels without type inference.
-    working = df_spectra[["normalized_smiles"]].reset_index(drop=True).copy()
-    working["row_index"] = pd.Series(df_spectra.index.tolist(), dtype=object)
-    grouped = working.groupby(
-        "normalized_smiles",
-        as_index=False,
-        sort=False,
-        dropna=False,
-        observed=True,
-    ).agg(indices=("row_index", list))
-
-    # Inspect enumeration status before selecting a canonical tautomer.
-    enumerator = rdMolStandardize.TautomerEnumerator()
-    enumerator.SetReassignStereo(False)
-    completed_status = rdMolStandardize.TautomerEnumeratorStatus.Completed
-
-    empty_record = {
-        "canonicalized_smiles": None,
-        "canonicalized_inchikey14": None,
-        "status": "failed",
-        "stage": None,
-        "tautomer_status": None,
-        "num_tautomers": None,
-        "error": None,
-    }
-
-    records = []
-
-    # Suppress RDKit messages only within this block, keeping progress readable.
-    with rdBase.BlockLogs():
-        for smiles in tqdm(
-            grouped["normalized_smiles"],
-            total=len(grouped),
-            desc="Canonicalizing SMILES",
-            unit="mol",
-        ):
-            record = empty_record.copy()
-            stage = "input"
-
-            try:
-                # Validate each raw grouping value before parsing it.
-                if not isinstance(smiles, str):
-                    raise ValueError("SMILES is missing or is not a string.")
-
-                if not smiles.strip():
-                    raise ValueError("SMILES is empty or contains only whitespace.")
-
-                # Parse and sanitize the molecule with RDKit's defaults.
-                stage = "parse"
-                mol = Chem.MolFromSmiles(smiles)
-
-                if mol is None:
-                    raise ValueError("MolFromSmiles returned None.")
-
-                if mol.GetNumAtoms() == 0:
-                    raise ValueError("The molecule contains no atoms.")
-
-                # Keep partial enumeration metadata for records needing review.
-                stage = "tautomer_enumeration"
-                enumeration = enumerator.Enumerate(mol)
-
-                record["tautomer_status"] = str(enumeration.status)
-                record["num_tautomers"] = len(enumeration)
-
-                if enumeration.status != completed_status:
-                    # An unfinished search does not imply an invalid molecule.
-                    record["status"] = "needs_review"
-                    record["error"] = (
-                        "Tautomer enumeration did not complete: "
-                        f"{enumeration.status}."
-                    )
-
-                else:
-                    if len(enumeration) == 0:
-                        raise ValueError("Tautomer enumeration returned no molecules.")
-
-                    # Select a canonical tautomer only after complete enumeration.
-                    stage = "canonical_selection"
-                    mol = enumerator.PickCanonical(enumeration)
-
-                    if mol is None or mol.GetNumAtoms() == 0:
-                        raise ValueError("No valid canonical tautomer was selected.")
-
-                    # Remove stereochemistry from the selected tautomer.
-                    stage = "remove_stereo"
-                    Chem.RemoveStereochemistry(mol)
-
-                    stage = "smiles_output"
-                    canonical_smiles = Chem.MolToSmiles(
-                        mol,
-                        canonical=True,
-                        isomericSmiles=True,
-                    )
-
-                    if not canonical_smiles:
-                        raise ValueError("Canonical SMILES is empty.")
-
-                    stage = "inchikey_output"
-                    inchikey = Chem.MolToInchiKey(mol)
-
-                    if not inchikey:
-                        raise ValueError("InChIKey generation failed.")
-
-                    key14 = inchikey.split("-")[0]
-
-                    if len(key14) != 14:
-                        raise ValueError(
-                            f"Invalid first InChIKey block: {inchikey}"
-                        )
-
-                    # Publish canonical outputs together only after full success.
-                    record.update(
-                        canonicalized_smiles=canonical_smiles,
-                        canonicalized_inchikey14=key14,
-                        status="ok",
-                    )
-
-            except (ValueError, RuntimeError) as exc:
-                record["status"] = "failed"
-                record["error"] = f"{type(exc).__name__}: {exc}"
-
-            if record["status"] != "ok":
-                record["stage"] = stage
-
-            # Append exactly one record per original SMILES group.
-            records.append(record)
-
-    # Preserve the complete output schema even when the input is empty.
-    report = pd.DataFrame(records, columns=list(empty_record))
-    report["num_tautomers"] = report["num_tautomers"].astype("Int64")
-
-    return pd.concat([grouped, report], axis=1)
-
-
-def build_structure_fingerprints(
-    df_index: pd.DataFrame,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Build Morgan fingerprints and combine matching structure records.
-
-    Compute one binary fingerprint per distinct canonical SMILES using
-    radius 2, 2048 bits, no chirality, and no count simulation. Combine
-    successful records only when both their supplied structure keys
-    and all fingerprint bits match exactly.
-
-    Parameters
-    ----------
-    df_index : pandas.DataFrame
-        Structure records, normally returned by canonicalize_smiles.
-        Requires 'canonicalized_inchikey14', 'canonicalized_smiles', and
-        'indices'. Structure keys must be hashable, normally strings;
-        SMILES values must be hashable scalars, normally nonempty
-        strings. Each 'indices' value must be an ordered sequence of
-        spectrum index labels, such as a list, tuple, or 1-D array.
-        Wrap scalar labels, including strings, in a sequence.
-        Duplicate labels and empty sequences are retained.
-
-        If 'status' is present, only rows equal to 'ok' are processed.
-        All selected rows must have nonmissing structure keys and
-        SMILES values. The input DataFrame's own index is not used as
-        a spectrum identifier.
-
-    Returns
-    -------
-    df_fingerprints : pandas.DataFrame
-        One row per distinct (structure key, fingerprint) pair, with
-        columns in this order:
-
-        * 'fingerprint': a 1-D numpy.ndarray of 2048 binary uint8 values.
-        * 'canonicalized_inchikey14': the supplied structure key.
-        * 'canonicalized_smiles_list': distinct successful SMILES in
-          their first-appearance order within this group.
-        * 'indices': input index-label sequences concatenated in source
-          row order, preserving their internal order and duplicates.
-
-        Groups follow their first appearance among successful input
-        rows. A structure key alone need not be unique in this table.
-    df_issues : pandas.DataFrame
-        One row per selected input record whose fingerprint generation
-        failed, in source row order. Columns are
-        'canonicalized_inchikey14', 'canonicalized_smiles_list' (a
-        one-element list), 'indices', and 'error'. The error records
-        the exception type and message. Repeated failures are not
-        merged. Rows excluded by the input 'status' filter do not
-        appear in either output.
-
-        Both tables have a new RangeIndex and retain their complete
-        column schemas when empty.
-
-    Raises
-    ------
-    KeyError
-        If a required column is missing.
-    ValueError
-        If a selected row has a missing canonical SMILES or structure key.
-    TypeError
-        If keys or SMILES are unhashable, or an index-label sequence
-        cannot be iterated.
-
-    Notes
-    -----
-    Supplied SMILES are parsed and sanitized by RDKit but are not
-    canonicalized by tautomer again. Structure keys are neither
-    recomputed nor checked against their SMILES. This function does
-    not enforce an RDKit version; use a consistent version when
-    building training labels and candidate fingerprints.
-
-    Successful fingerprints and ValueError/RuntimeError failures are
-    cached per distinct SMILES for this call. Those failures become
-    issue rows; setup errors and other unexpected exceptions propagate.
-    RDKit logs are temporarily suppressed while generating fingerprints,
-    and tqdm reports progress. Packed bits are used only for exact
-    grouping; the returned fingerprints remain unpacked uint8 arrays.
-
-    The input is not modified. Concatenated index lists do not restore
-    the original spectrum order across previously grouped records.
-    Identical fingerprints alone do not establish structural identity,
-    so records with different supplied keys always remain separate.
-    """
-    key_col = "canonicalized_inchikey14"
-    smiles_col = "canonicalized_smiles"
-
-    # Validate columns before selecting successful canonicalization records.
-    required_columns = [key_col, smiles_col, "indices"]
-    missing = [name for name in required_columns if name not in df_index.columns]
-    if missing:
-        raise KeyError(f"Missing required columns: {missing}")
-
-    if "status" in df_index.columns:
-        source = df_index.loc[
-            df_index["status"] == "ok",
-            required_columns,
-        ].copy()
-    else:
-        source = df_index[required_columns].copy()
-
-    if source[[key_col, smiles_col]].isna().any().any():
-        raise ValueError("Selected records contain missing canonical SMILES or keys.")
-
-    # Keep the fingerprint specification fixed across all selected records.
-    fp_generator = rdFingerprintGenerator.GetMorganGenerator(
-        radius=2,
-        fpSize=2048,
-        includeChirality=False,
-        countSimulation=False,
-    )
-
-    # Cache both successes and failures for each distinct SMILES.
-    fp_cache = {}
-    fp_errors = {}
-
-    unique_smiles = source[smiles_col].drop_duplicates()
-
-    # Suppress RDKit messages only while generating fingerprints.
-    with rdBase.BlockLogs():
-        for smiles in tqdm(
-            unique_smiles,
-            total=len(unique_smiles),
-            desc="Generating fingerprints",
-            unit="mol",
-        ):
-            try:
-                if not isinstance(smiles, str) or not smiles.strip():
-                    raise ValueError("Canonical SMILES must be a nonempty string.")
-
-                mol = Chem.MolFromSmiles(smiles)
-
-                if mol is None or mol.GetNumAtoms() == 0:
-                    raise ValueError("Canonical SMILES could not be parsed as a molecule.")
-
-                fp_cache[smiles] = fp_generator.GetFingerprintAsNumPy(mol).astype(
-                    np.uint8, copy=False
-                )
-
-            except (ValueError, RuntimeError) as exc:
-                fp_errors[smiles] = f"{type(exc).__name__}: {exc}"
-
-    # Group only records sharing both the supplied key and every fingerprint bit.
-    fingerprint_groups = {}
-    issue_records = []
-
-    for row in tqdm(
-        source.itertuples(index=False),
-        total=len(source),
-        desc="Grouping fingerprints",
-        unit="record",
-    ):
-        key = row.canonicalized_inchikey14
-        smiles = row.canonicalized_smiles
-        indices = list(row.indices)
-
-        # Report each failed source record without dropping its spectrum indices.
-        if smiles in fp_errors:
-            issue_records.append(
-                {
-                    "canonicalized_inchikey14": key,
-                    "canonicalized_smiles_list": [smiles],
-                    "indices": indices,
-                    "error": fp_errors[smiles],
-                }
-            )
+            precursor = row.get("precursor_mz")
+            if isinstance(precursor, bool) or not isinstance(precursor, Real) or not np.isfinite(precursor) or precursor <= 0:
+                issue(position, label, source, "precursor_mz", "invalid_precursor_for_filter", "skip_precursor_filter", "Kept precursor unchanged; skipped the precursor-m/z peak cutoff.")
+            else:
+                keep &= mzs <= precursor + maximum_mz_above_precursor
+        counts["peaks_after_precursor_filter"] += int(keep.sum())
+        selected = np.flatnonzero(keep)
+        if maximum_peak_count is not None and len(selected) > maximum_peak_count:
+            strongest = np.argsort(-intensities[selected], kind="stable")[:maximum_peak_count]
+            selected = np.sort(selected[strongest])
+        counts["peaks_after_cap"] += len(selected)
+        if not len(selected) or (minimum_peak_count is not None and len(selected) < minimum_peak_count):
+            issue(position, label, source, "num_peaks", "too_few_peaks", "drop_spectrum", f"Only {len(selected)} peaks remain after filtering and capping.", "info")
             continue
 
-        fp = fp_cache[smiles]
+        retained_intensities = intensities[selected]
+        if renormalize:
+            retained_maximum = float(retained_intensities.max())
+            if retained_maximum <= 0:
+                issue(position, label, source, "ms2_normalized_intensities", "zero_intensity_after_filtering", "drop_spectrum", "Surviving peaks have zero maximum intensity and cannot be renormalized.", "error")
+                continue
+            retained_intensities = retained_intensities / retained_maximum
 
-        # Packing the fixed-length bit vector preserves exact equality.
-        merge_key = (key, np.packbits(fp).tobytes())
+        original_adduct = row.get("adduct")
+        recognized_adduct = True
+        try:
+            adduct = _canonicalize_adduct(original_adduct)
+        except ValueError as exc:
+            recognized_adduct = False
+            adduct = original_adduct if unknown_adduct_policy == "keep" else None
+            action = {
+                "drop": "drop_spectrum", "keep": "keep_value", "missing": "set_missing",
+            }[unknown_adduct_policy]
+            issue(position, label, source, "adduct", "unsupported_adduct", action, str(exc))
+            if unknown_adduct_policy == "drop":
+                continue
+        if adduct is None:
+            counts["missing_adduct"] += 1
+        elif isinstance(original_adduct, str) and adduct != original_adduct:
+            counts["adduct_changed"] += 1
 
-        if merge_key not in fingerprint_groups:
-            fingerprint_groups[merge_key] = {
-                "fingerprint": fp.copy(),
-                "canonicalized_inchikey14": key,
-                "canonicalized_smiles_list": [],
-                "indices": [],
-            }
+        mode = row.get("ionization_mode")
+        mode = mode.strip().lower() if isinstance(mode, str) else None
+        if recognized_adduct and adduct and mode in {"positive", "negative"}:
+            expected_sign = "+" if mode == "positive" else "-"
+            if adduct[-1] != expected_sign:
+                action = "keep_spectrum" if adduct_mode_conflict_policy == "keep" else "drop_spectrum"
+                issue(position, label, source, "adduct/ionization_mode", "adduct_mode_conflict", action, f"Adduct {adduct!r} conflicts with ionization_mode={mode!r}; neither field was inferred from the other.")
+                if adduct_mode_conflict_policy == "drop":
+                    continue
 
-        merged = fingerprint_groups[merge_key]
+        energy = row.get("collision_energy_ev")
+        if _missing_metadata(energy):
+            energy = np.nan
+        else:
+            try:
+                values = np.asarray(energy)
+                if values.ndim != 1 or values.dtype.kind not in "iuf" or not np.isfinite(values).all() or (values < 0).any():
+                    raise ValueError("collision_energy_ev must be a finite nonnegative numeric list in eV.")
+                energy = values.astype(np.float64).tolist() if len(values) else np.nan
+            except (TypeError, ValueError, OverflowError) as exc:
+                energy = np.nan
+                issue(position, label, source, "collision_energy_ev", "invalid_collision_energy", "set_missing", str(exc))
+        if _missing_metadata(energy):
+            counts["missing_collision_energy"] += 1
+        base_peak = row.get("base_peak_intensity")
+        if _missing_metadata(base_peak):
+            base_peak = np.nan
+        else:
+            try:
+                if isinstance(base_peak, (bool, np.bool_)):
+                    raise ValueError("Boolean base-peak intensity is invalid.")
+                base_peak = float(base_peak)
+                if not np.isfinite(base_peak) or base_peak <= 0:
+                    raise ValueError("base_peak_intensity must be finite and positive, or missing.")
+            except (TypeError, ValueError, OverflowError) as exc:
+                base_peak = np.nan
+                issue(position, label, source, "base_peak_intensity", "invalid_base_peak", "set_missing", str(exc))
+        if source == "gnps" and np.isfinite(base_peak) and (gnps_untrusted_base_peaks is None or base_peak in untrusted_base_peaks):
+            issue(position, label, source, "base_peak_intensity", "untrusted_base_peak", "set_missing", f"GNPS base-peak value {base_peak:g} is excluded by the configured metadata rule.")
+            base_peak = np.nan
+        if not np.isfinite(base_peak):
+            counts["missing_base_peak"] += 1
+        counts["low_resolution_flagged"] += bool(low_reasons)
+        if renormalize:
+            counts["spectra_renormalized"] += 1
+        update = {
+            "ms2_mzs": mzs[selected], "ms2_normalized_intensities": retained_intensities,
+            "num_peaks": len(selected), "adduct": adduct,
+            "adduct_before_cleaning": row.get("adduct_before_cleaning", original_adduct),
+            "collision_energy_ev": energy, "base_peak_intensity": base_peak,
+            "is_low_resolution": bool(low_reasons),
+            "low_resolution_reasons": low_reasons,
+        }
+        if has_raw:
+            update["ms2_intensities"] = raw[selected]
+        retained_positions.append(position)
+        updates.append(update)
 
-        merged["canonicalized_smiles_list"].append(smiles)
+    cleaned = df_spectra.iloc[retained_positions].copy()
+    object_columns = [
+        "ms2_mzs", "ms2_normalized_intensities", "adduct", "adduct_before_cleaning",
+        "collision_energy_ev", "low_resolution_reasons",
+    ] + (["ms2_intensities"] if has_raw else [])
+    for name in object_columns:
+        cleaned[name] = _object_values([row[name] for row in updates])
+    for name, dtype in (("num_peaks", np.int64), ("base_peak_intensity", np.float64), ("is_low_resolution", bool)):
+        cleaned[name] = np.asarray([row[name] for row in updates], dtype=dtype)
+    initial_sources = df_spectra["ingest_lib"].value_counts()
+    retained_sources = cleaned["ingest_lib"].value_counts()
+    info_list = [f"Initial spectra: {len(df_spectra)}. Retained spectra: {len(cleaned)}."]
+    info_list.append("No structure parsing, mass calculation or mass filtering was performed.")
+    info_list.append(
+        "Retained normalized intensities were renormalized to a maximum of 1 after peak filtering and capping."
+        if renormalize else "Intensity renormalization disabled; retained intensity values were not rescaled."
+    )
+    info_list.extend(f"{library}: retained {int(retained_sources.get(library, 0))}/{int(initial_sources.get(library, 0))} spectra." for library in TARGET_LIBRARIES)
+    info_list.extend(f"{name}: {value}." for name, value in sorted(counts.items()))
+    info_list.append("Peak counters cover spectra reaching peak filtering, before final spectrum exclusions.")
+    return cleaned, pd.DataFrame(issues, columns=_ISSUE_COLUMNS), info_list
 
-        # Concatenate each source list without sorting or deduplicating labels.
-        merged["indices"].extend(indices)
 
-    # Deduplicate SMILES within each group, preserving first appearance.
-    for record in fingerprint_groups.values():
-        record["canonicalized_smiles_list"] = list(
-            dict.fromkeys(record["canonicalized_smiles_list"])
+def _molecule_element_counts(molecule) -> dict[str, int]:
+    """Count all atoms, including implicit and bracket-specified hydrogens."""
+    counts = Counter()
+    for atom in molecule.GetAtoms():
+        if atom.GetAtomicNum() < 1 or atom.GetAtomicNum() > 118:
+            raise ValueError("Structure contains a dummy or unsupported atom.")
+        counts[atom.GetSymbol()] += 1
+        # Explicit hydrogen neighbors are already atoms in the graph; do not
+        # count those twice when adding an atom's implicit/bracket H count.
+        counts["H"] += atom.GetTotalNumHs(includeNeighbors=False)
+    return {symbol: int(count) for symbol, count in counts.items() if count}
+
+
+def _canonicalize_structure_for_spectrum(
+    smiles, enumerator, *, multi_fragment_policy: str,
+) -> dict:
+    """Inspect a structure, then produce canonical structure metadata once.
+
+    Isotopes, radicals and net charge are checked before hydrogen removal or
+    tautomer processing. Partial enumeration uses Canonicalize on the original
+    molecule as an explicit fallback and retains its outputs as needs_review.
+    The caller controls RDKit log suppression and expands results to spectra.
+    """
+    if multi_fragment_policy not in {"drop", "keep"}:
+        raise ValueError("multi_fragment_policy must be 'drop' or 'keep'.")
+    record = {
+        "canonicalize_smiles": None,
+        "canonicalize_inchikey14": None,
+        "canonicalize_molecular_formula": None,
+        "canonicalize_exact_mass": np.nan,
+        "element_counts": None,
+        "status": "failed",
+        "stage": None,
+        "error": None,
+        "tautomer_status": None,
+        "num_tautomers": None,
+        "exclusions": [],
+        "net_charge": None,
+    }
+    stage = "input"
+    try:
+        if not isinstance(smiles, str) or not smiles.strip():
+            raise ValueError("SMILES is missing, empty, or is not a string.")
+        stage = "parse"
+        parameters = Chem.SmilesParserParams()
+        parameters.removeHs = False
+        molecule = Chem.MolFromSmiles(smiles, parameters)
+        if molecule is None or molecule.GetNumAtoms() == 0:
+            raise ValueError("SMILES could not be parsed as a nonempty molecule.")
+
+        stage = "structure_checks"
+        atoms = tuple(molecule.GetAtoms())
+        charge = sum(atom.GetFormalCharge() for atom in atoms)
+        record["net_charge"] = int(charge)
+        if any(atom.GetIsotope() != 0 for atom in atoms):
+            record["exclusions"].append("isotope_structure")
+        if any(atom.GetNumRadicalElectrons() > 0 for atom in atoms):
+            record["exclusions"].append("radical_structure")
+        if charge != 0:
+            record["exclusions"].append("nonzero_net_charge")
+        if multi_fragment_policy == "drop" and len(Chem.GetMolFrags(molecule)) > 1:
+            record["exclusions"].append("multiple_fragments")
+        if record["exclusions"]:
+            record.update(
+                status="excluded", stage=stage,
+                error="Structure excluded by: " + ", ".join(record["exclusions"]) + ".",
+            )
+            return record
+        original_counts = _molecule_element_counts(molecule)
+
+        stage = "remove_hydrogens"
+        source = Chem.RemoveHs(molecule)
+        stage = "tautomer_enumeration"
+        enumeration = enumerator.Enumerate(source)
+        record["tautomer_status"] = str(enumeration.status)
+        record["num_tautomers"] = len(enumeration)
+        incomplete = enumeration.status != rdMolStandardize.TautomerEnumeratorStatus.Completed
+        if incomplete:
+            fallback_message = (
+                f"Tautomer enumeration did not complete ({enumeration.status}); "
+                "used TautomerEnumerator.Canonicalize on the original molecule "
+                "and retained its result for review."
+            )
+            stage = "canonicalize_fallback"
+            canonical = enumerator.Canonicalize(source)
+        else:
+            if len(enumeration) == 0:
+                raise ValueError("Completed tautomer enumeration returned no molecules.")
+            stage = "canonical_selection"
+            canonical = enumerator.PickCanonical(enumeration)
+        if canonical is None or canonical.GetNumAtoms() == 0:
+            raise ValueError("Canonical tautomer selection returned no molecule.")
+
+        stage = "remove_stereo"
+        Chem.RemoveStereochemistry(canonical)
+        stage = "canonical_validation"
+        if any(atom.GetIsotope() != 0 for atom in canonical.GetAtoms()):
+            raise ValueError("Canonical structure unexpectedly contains isotope labels.")
+        if any(atom.GetNumRadicalElectrons() > 0 for atom in canonical.GetAtoms()):
+            raise ValueError("Canonical structure unexpectedly contains radical electrons.")
+        if Chem.GetFormalCharge(canonical) != 0:
+            raise ValueError("Canonical structure unexpectedly has nonzero net charge.")
+        canonical_counts = _molecule_element_counts(canonical)
+        if canonical_counts != original_counts:
+            raise ValueError("Canonicalization changed the structure's elemental composition.")
+        if multi_fragment_policy == "drop" and len(Chem.GetMolFrags(canonical)) != 1:
+            raise ValueError("Canonicalization unexpectedly produced multiple fragments.")
+
+        stage = "formula_output"
+        formula = rdMolDescriptors.CalcMolFormula(canonical)
+        if not isinstance(formula, str) or not formula:
+            raise ValueError("Canonical molecular formula generation failed.")
+        stage = "mass_output"
+        exact_mass = float(rdMolDescriptors.CalcExactMolWt(canonical))
+        if not np.isfinite(exact_mass) or exact_mass <= 0:
+            raise ValueError("Canonical exact mass must be finite and positive.")
+        stage = "smiles_output"
+        canonical_smiles = Chem.MolToSmiles(canonical, canonical=True, isomericSmiles=True)
+        if not canonical_smiles:
+            raise ValueError("Canonical SMILES generation failed.")
+        stage = "inchikey_output"
+        inchikey = Chem.MolToInchiKey(canonical)
+        key14 = inchikey.split("-")[0] if inchikey else ""
+        if re.fullmatch(r"[A-Z]{14}", key14) is None:
+            raise ValueError("Canonical InChIKey generation failed.")
+
+        # Publish outputs together, only after every structure-level check.
+        record.update(
+            canonicalize_smiles=canonical_smiles,
+            canonicalize_inchikey14=key14,
+            canonicalize_molecular_formula=formula,
+            canonicalize_exact_mass=exact_mass,
+            element_counts=canonical_counts,
+            status="needs_review" if incomplete else "ok",
+            stage="tautomer_enumeration" if incomplete else None,
+            error=fallback_message if incomplete else None,
         )
-
-    # Keep complete output schemas when no records succeed or fail.
-    df_fingerprints = pd.DataFrame(
-        list(fingerprint_groups.values()),
-        columns=[
-            "fingerprint",
-            "canonicalized_inchikey14",
-            "canonicalized_smiles_list",
-            "indices",
-        ],
-    )
-
-    df_issues = pd.DataFrame(
-        issue_records,
-        columns=[
-            "canonicalized_inchikey14",
-            "canonicalized_smiles_list",
-            "indices",
-            "error",
-        ],
-    )
-
-    return df_fingerprints, df_issues
+    except (ValueError, RuntimeError, TypeError, OverflowError) as exc:
+        record.update(status="failed", stage=stage, error=f"{type(exc).__name__}: {exc}")
+    return record
 
 
-def merge_fingerprints(
-    df_clean: pd.DataFrame,
-    df_fingerprint: pd.DataFrame,
-) -> pd.DataFrame:
-    """Attach fingerprint labels to spectra by their original index labels.
+def _theoretical_precursor_from_structure(record: dict, adduct) -> tuple[str, float]:
+    """Predict ion m/z from a neutral canonical structure and explicit adduct."""
+    if record.get("status") not in {"ok", "needs_review"} or record.get("net_charge") != 0:
+        raise ValueError("A successfully processed neutral structure is required.")
+    mass = record.get("canonicalize_exact_mass")
+    if isinstance(mass, bool) or not isinstance(mass, Real) or not np.isfinite(mass) or mass <= 0:
+        raise ValueError("Canonical exact mass must be finite and positive.")
+    counts = record.get("element_counts")
+    atomic_masses = _atomic_masses()
+    if not isinstance(counts, dict) or not counts or any(
+        symbol not in atomic_masses or isinstance(count, bool)
+        or not isinstance(count, Integral) or count <= 0
+        for symbol, count in counts.items()
+    ):
+        raise ValueError("Canonical elemental composition must contain valid positive atom counts.")
+    canonical_adduct = _canonicalize_adduct(adduct)
+    if canonical_adduct is None:
+        raise ValueError("Adduct is missing; theoretical precursor m/z cannot be calculated.")
+    multimer, charge, changes = _parse_adduct_signature(canonical_adduct)
+    ion_counts = {symbol: multimer * int(count) for symbol, count in counts.items()}
+    for symbol, count in changes:
+        ion_counts[symbol] = ion_counts.get(symbol, 0) + count
+    negative = {symbol: count for symbol, count in ion_counts.items() if count < 0}
+    if negative:
+        raise ValueError(f"Adduct losses exceed the structure's available atoms: {negative}.")
+    if not any(count > 0 for count in ion_counts.values()):
+        raise ValueError("Adduct leaves no atoms in the predicted ion.")
+    try:
+        shift = sum(atomic_masses[symbol] * count for symbol, count in changes)
+        ion_mass = multimer * float(mass) + shift - charge * ELECTRON_MASS_DA
+        expected_mz = ion_mass / abs(charge)
+    except (OverflowError, ValueError, ZeroDivisionError) as exc:
+        raise ValueError("Theoretical precursor m/z exceeds the supported numeric range.") from exc
+    if not np.isfinite(expected_mz) or expected_mz <= 0:
+        raise ValueError("Theoretical precursor m/z must be finite and positive.")
+    return canonical_adduct, float(expected_mz)
+
+
+def canonicalize_all_libs_smiles(
+    df_cleaned: pd.DataFrame,
+    *,
+    precursor_ppm_threshold: float = 10.0,
+    mass_range: tuple[float, float] | None = (100.0, 1500.0),
+    return_issues: bool = False,
+    show_progress: bool = True,
+    verbose: bool = True,
+) -> pd.DataFrame | tuple[pd.DataFrame, pd.DataFrame]:
+    """Canonicalize structures, validate precursor m/z and retain spectrum rows.
 
     Parameters
     ----------
-    df_clean : pandas.DataFrame
-        One spectrum per row, with a unique index. Supports ordinary
-        Index and MultiIndex labels, including explicitly supplied
-        missing labels. No particular spectrum columns are required.
-    df_fingerprint : pandas.DataFrame
-        Label records, normally returned by build_structure_fingerprints.
-        Requires 'indices', 'fingerprint', 'canonicalized_inchikey14',
-        and 'canonicalized_smiles_list'. Each 'indices' value must be
-        a list, tuple, or 1-D array of full spectrum index labels,
-        even for a single string label. MultiIndex labels must be
-        tuples. Empty sequences are ignored; a sequence containing
-        None or NaN still supplies an actual index label.
-
-        Each spectrum label may occur at most once across all sequences,
-        including labels absent from df_clean. The label table's own
-        index is ignored. Extra columns are not copied.
+    df_cleaned : pandas.DataFrame
+        Cleaned spectra with normalized_smiles, adduct and precursor_mz.
+        Other columns, retained row order and original index labels are
+        preserved, including duplicate labels. Each retained spectrum stays
+        one row; distinct SMILES strings are cached only for computation.
+    precursor_ppm_threshold : float, default 10.0
+        Maximum absolute error in ppm, relative to calculated precursor m/z.
+        Must be finite and nonnegative. Bounds are inclusive with a one-ULP
+        outward allowance for floating-point rounding at the boundary.
+    mass_range : tuple of float or None, default (100.0, 1500.0)
+        Inclusive (minimum, maximum) canonical molecular exact mass in Da.
+        Bounds must be finite and satisfy 0 <= minimum <= maximum. Filtering
+        uses canonicalize_exact_mass, not precursor m/z or adduct ion mass,
+        and runs before precursor validation. None disables this filter.
+    return_issues : bool, default False
+        Return only df_canonicalized by default. True additionally returns
+        df_issues with each excluded row's original position/index, reason
+        and available calculated values. Retained incomplete-enumeration
+        rows are also recorded as warnings. Nothing is saved automatically.
+    show_progress : bool, default True
+        Display progress over input spectra. RDKit messages are suppressed
+        within processing so they do not interrupt tqdm.
+    verbose : bool, default True
+        Print input/output counts and exclusions by reason. Counts are per
+        spectrum, not per unique structure. Isotope/radical/charge/fragment
+        counts may overlap; dropped_spectra counts each removed row once.
 
     Returns
     -------
-    df_merged : pandas.DataFrame
-        A new table retaining all spectrum rows, their order, and the
-        original index and names. The columns 'fingerprint',
-        'canonicalized_inchikey14', and 'canonicalized_smiles_list' are
-        appended in that order, replacing any existing columns of the
-        same names. Other spectrum columns are preserved.
-
-        Unmatched spectra have missing label values. Label records
-        referring only to spectra absent from df_clean add no rows.
-        Empty inputs still produce the complete set of label columns.
-
-    Raises
-    ------
-    KeyError
-        If a required label-table column is missing.
-    pandas.errors.MergeError
-        If the spectrum index is not unique, or an index label occurs
-        more than once in the expanded label mapping.
-    TypeError
-        If an index-label sequence has no length, or its labels are
-        unhashable and cannot be aligned.
+    df_canonicalized : pandas.DataFrame
+        Retained spectra with canonicalize_smiles, canonicalize_inchikey14,
+        canonicalize_molecular_formula, canonicalize_exact_mass (Da), status,
+        tautomer_status, num_tautomers, canonicalize_error, calculated_adduct,
+        calculated_precursor_mz, calculated_precursor_error_da and
+        calculated_precursor_error_ppm. Errors are signed: measured minus
+        calculated. Existing molecular_formula, precursor_mz and
+        precursor_error_ppm are not overwritten. status is 'ok' or
+        'needs_review' for a successful incomplete-enumeration fallback.
+        attrs['canonicalization_summary'] contains JSON-serializable counts.
+    df_issues : pandas.DataFrame, optional
+        Returned only when return_issues=True. Includes original row_position
+        and row_index, raw input fields, stage/status and calculated fields.
+        It is not stored in DataFrame attrs, so normal Parquet saving remains
+        possible without serializing another DataFrame as metadata.
 
     Notes
     -----
-    Alignment uses complete index labels, not row positions or
-    MultiIndex level names. No fingerprint generation or validation
-    is performed here. Neither input table is modified in place, but
-    the nested fingerprint arrays and SMILES lists are not deep-copied
-    and may be shared between inputs and output rows.
-    """
-    label_columns = [
-        "fingerprint",
-        "canonicalized_inchikey14",
-        "canonicalized_smiles_list",
-    ]
+    Requires RDKit 2026.03.3, matching this project's canonicalization rules.
+    Before tautomer processing, remove explicitly isotope-labeled structures,
+    radicals, nonzero total formal charge and disconnected multicomponent
+    structures. Net-zero zwitterions are allowed. No salt stripping or charge
+    neutralization is performed. Complete enumeration uses PickCanonical;
+    incomplete enumeration explicitly calls Canonicalize on the original
+    molecule, records the initial enumeration status and keeps successful
+    fallback output as needs_review. Stereochemistry is then removed.
 
-    required_columns = ["indices", *label_columns]
-    missing = [
-        name for name in required_columns if name not in df_fingerprint.columns
-    ]
+    Mass and formula are computed from the resulting canonical structure.
+    Spectra below or above mass_range are removed and counted separately.
+    For adduct [nM+/-formula]q, predicted m/z is
+    (n * exact_mass + elemental_mass_shift - q * electron_mass) / abs(q).
+    The composition is checked so losses cannot create negative atom counts.
+    Invalid structures/adducts/precursors, processing failures and excessive
+    precursor error are removed and counted. No spectrum normalization,
+    fingerprint generation or spectrum grouping is performed.
+    The peak arrays and the input DataFrame are not modified.
+    """
+    if not isinstance(df_cleaned, pd.DataFrame):
+        raise TypeError("df_cleaned must be a pandas DataFrame.")
+    if not df_cleaned.columns.is_unique:
+        raise ValueError("DataFrame column names must be unique.")
+    required = ["normalized_smiles", "adduct", "precursor_mz"]
+    missing = [name for name in required if name not in df_cleaned]
     if missing:
         raise KeyError(f"Missing required columns: {missing}")
+    if isinstance(precursor_ppm_threshold, bool) or not isinstance(precursor_ppm_threshold, Real):
+        raise TypeError("precursor_ppm_threshold must be a real number.")
+    if not np.isfinite(precursor_ppm_threshold) or precursor_ppm_threshold < 0:
+        raise ValueError("precursor_ppm_threshold must be finite and nonnegative.")
+    if mass_range is not None:
+        if not isinstance(mass_range, tuple) or len(mass_range) != 2:
+            raise TypeError("mass_range must be a (minimum, maximum) tuple or None.")
+        if any(isinstance(bound, bool) or not isinstance(bound, Real) for bound in mass_range):
+            raise TypeError("mass_range bounds must be real numbers, not booleans.")
+        if any(not np.isfinite(bound) for bound in mass_range):
+            raise ValueError("mass_range bounds must be finite.")
+        mass_range = tuple(float(bound) for bound in mass_range)
+        if not 0 <= mass_range[0] <= mass_range[1]:
+            raise ValueError("mass_range must satisfy 0 <= minimum <= maximum.")
+    for name, value in (("return_issues", return_issues), ("show_progress", show_progress), ("verbose", verbose)):
+        if not isinstance(value, bool):
+            raise TypeError(f"{name} must be a boolean.")
+    if rdBase.rdkitVersion != "2026.03.3":
+        raise RuntimeError(f"RDKit 2026.03.3 is required; found {rdBase.rdkitVersion}.")
 
-    if not df_clean.index.is_unique:
-        raise pd.errors.MergeError("df_clean must have a unique spectrum index.")
+    structure_columns = [
+        "canonicalize_smiles", "canonicalize_inchikey14",
+        "canonicalize_molecular_formula", "canonicalize_exact_mass",
+        "status", "tautomer_status", "num_tautomers", "canonicalize_error",
+    ]
+    calculated_columns = [
+        "calculated_adduct", "calculated_precursor_mz",
+        "calculated_precursor_error_da", "calculated_precursor_error_ppm",
+    ]
+    output_columns = structure_columns + calculated_columns
+    issue_columns = _ISSUE_COLUMNS + required + output_columns + ["stage"]
+    output_values = {name: [] for name in output_columns}
+    issue_records, kept_positions = [], []
+    removed_by_reason, issue_counts = Counter(), Counter()
+    structure_cache = {}
+    enumerator = rdMolStandardize.TautomerEnumerator()
+    enumerator.SetReassignStereo(False)
+    threshold = float(precursor_ppm_threshold)
+    retained_needs_review = 0
 
-    # Empty sequences must not become the artificial NaN rows made by explode.
-    has_indices = df_fingerprint["indices"].map(len).gt(0)
-    label_mapping = (
-        df_fingerprint.loc[has_indices, required_columns]
-        .explode("indices")
-        .set_index("indices")
-    )
+    def record_issue(position, label, row, result, calculated, code, field, message, *, dropped, stage=None):
+        issue_counts[code] += 1
+        if dropped:
+            removed_by_reason[code] += 1
+        if not return_issues:
+            return
+        audit = {
+            "row_position": position, "row_index": label,
+            "ingest_lib": row.get("ingest_lib"), "field": field,
+            "issue_code": code, "severity": "error" if dropped else "warning",
+            "action": "drop_spectrum" if dropped else "keep_spectrum",
+            "message": message,
+            **{name: row[name] for name in required},
+            **{name: result.get(name) for name in structure_columns},
+            **calculated,
+            "canonicalize_error": result.get("error"),
+            "stage": stage or result.get("stage"),
+        }
+        if dropped and result.get("status") != "excluded":
+            audit["status"] = "failed"
+        issue_records.append(audit)
 
-    if not label_mapping.index.is_unique:
-        raise pd.errors.MergeError(
-            "Each spectrum index may occur only once in fingerprint indices."
-        )
+    columns = required + (["ingest_lib"] if "ingest_lib" in df_cleaned else [])
+    rows = df_cleaned[columns].itertuples(index=True, name=None)
+    with rdBase.BlockLogs(), tqdm(
+        total=len(df_cleaned), desc="Canonicalize and check precursors",
+        unit="spectrum", disable=not show_progress, leave=False,
+    ) as progress:
+        for position, values in enumerate(rows):
+            progress.update(1)
+            label, row = values[0], dict(zip(columns, values[1:]))
+            smiles = row["normalized_smiles"]
+            if isinstance(smiles, str):
+                if smiles not in structure_cache:
+                    structure_cache[smiles] = _canonicalize_structure_for_spectrum(
+                        smiles, enumerator, multi_fragment_policy="drop",
+                    )
+                result = structure_cache[smiles]
+            else:
+                result = _canonicalize_structure_for_spectrum(
+                    smiles, enumerator, multi_fragment_policy="drop",
+                )
+            calculated = dict.fromkeys(calculated_columns, np.nan)
+            calculated["calculated_adduct"] = None
+            if result["exclusions"]:
+                for code in result["exclusions"]:
+                    record_issue(position, label, row, result, calculated, code, "normalized_smiles", result["error"], dropped=True)
+                continue
+            if result["status"] not in {"ok", "needs_review"}:
+                stage = result.get("stage")
+                code = "invalid_smiles" if stage in {"input", "parse"} else (
+                    "dummy_atom" if stage == "structure_checks" else "canonicalization_failed"
+                )
+                record_issue(position, label, row, result, calculated, code, "normalized_smiles", result.get("error"), dropped=True)
+                continue
 
-    # Treat MultiIndex tuples as full labels rather than joining by level names.
-    target_index = pd.Index(
-        df_clean.index.tolist(), dtype=object, tupleize_cols=False
-    )
-    aligned = label_mapping.reindex(target_index)
+            if mass_range is not None:
+                exact_mass = result["canonicalize_exact_mass"]
+                minimum_mass, maximum_mass = mass_range
+                if exact_mass < minimum_mass or exact_mass > maximum_mass:
+                    code = (
+                        "molecular_mass_below_minimum" if exact_mass < minimum_mass
+                        else "molecular_mass_above_maximum"
+                    )
+                    record_issue(
+                        position, label, row, result, calculated, code,
+                        "canonicalize_exact_mass",
+                        f"Canonical molecular exact mass {exact_mass:.12g} Da is outside "
+                        f"the inclusive range [{minimum_mass:g}, {maximum_mass:g}] Da.",
+                        dropped=True, stage="mass_range_validation",
+                    )
+                    continue
 
-    # Assign by position after alignment to preserve the original spectrum index.
-    df_merged = df_clean.drop(columns=label_columns, errors="ignore")
-    for column in label_columns:
-        df_merged[column] = aligned[column].to_numpy(dtype=object)
+            try:
+                canonical_adduct = _canonicalize_adduct(row["adduct"])
+                if canonical_adduct is None:
+                    raise ValueError("Adduct is missing; precursor m/z cannot be validated.")
+                calculated["calculated_adduct"] = canonical_adduct
+            except (TypeError, ValueError, OverflowError) as exc:
+                record_issue(position, label, row, result, calculated, "invalid_adduct", "adduct", str(exc), dropped=True, stage="adduct_validation")
+                continue
+            try:
+                _, expected_mz = _theoretical_precursor_from_structure(result, canonical_adduct)
+                calculated["calculated_precursor_mz"] = expected_mz
+            except (TypeError, ValueError, RuntimeError, OverflowError) as exc:
+                record_issue(position, label, row, result, calculated, "incompatible_adduct", "adduct", str(exc), dropped=True, stage="precursor_calculation")
+                continue
+            observed_mz = row["precursor_mz"]
+            if isinstance(observed_mz, bool) or not isinstance(observed_mz, Real) or not np.isfinite(observed_mz) or observed_mz <= 0:
+                record_issue(position, label, row, result, calculated, "invalid_precursor", "precursor_mz", "Measured precursor_mz must be a finite positive number.", dropped=True, stage="precursor_validation")
+                continue
+            observed_mz = float(observed_mz)
+            error_da = observed_mz - expected_mz
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                error_ppm = float(np.float64(error_da) / expected_mz * 1e6)
+                lower = float(np.nextafter(np.float64(expected_mz) * (1 - threshold / 1e6), -np.inf))
+                upper = float(np.nextafter(np.float64(expected_mz) * (1 + threshold / 1e6), np.inf))
+            calculated.update(
+                calculated_precursor_error_da=error_da,
+                calculated_precursor_error_ppm=error_ppm,
+            )
+            if not np.isfinite(error_ppm) or observed_mz < lower or observed_mz > upper:
+                record_issue(position, label, row, result, calculated, "precursor_error_above_threshold", "precursor_mz", f"Signed precursor error {error_ppm:.8g} ppm exceeds the absolute threshold of {threshold:g} ppm.", dropped=True, stage="precursor_validation")
+                continue
+            if result["status"] == "needs_review":
+                retained_needs_review += 1
+                record_issue(position, label, row, result, calculated, "tautomer_incomplete", "normalized_smiles", result["error"], dropped=False)
+            kept_positions.append(position)
+            for name in structure_columns:
+                output_values[name].append(result.get("error") if name == "canonicalize_error" else result[name])
+            for name in calculated_columns:
+                output_values[name].append(calculated[name])
 
-    return df_merged
+    df_canonicalized = df_cleaned.iloc[kept_positions].copy()
+    numeric_columns = {
+        "canonicalize_exact_mass", "calculated_precursor_mz",
+        "calculated_precursor_error_da", "calculated_precursor_error_ppm",
+    }
+    for name, values in output_values.items():
+        if name in numeric_columns:
+            df_canonicalized[name] = np.asarray(values, dtype=np.float64)
+        elif name == "num_tautomers":
+            df_canonicalized[name] = pd.array(values, dtype="Int64")
+        else:
+            df_canonicalized[name] = _object_values(values)
+    reason_order = [
+        "isotope_structure", "radical_structure", "nonzero_net_charge",
+        "multiple_fragments", "invalid_smiles", "dummy_atom",
+        "canonicalization_failed", "molecular_mass_below_minimum",
+        "molecular_mass_above_maximum", "invalid_adduct", "incompatible_adduct",
+        "invalid_precursor", "precursor_error_above_threshold",
+    ]
+    summary = {
+        "input_spectra": len(df_cleaned), "output_spectra": len(df_canonicalized),
+        "dropped_spectra": len(df_cleaned) - len(df_canonicalized),
+        "retained_needs_review": retained_needs_review,
+        "unique_smiles_strings_processed": len(structure_cache),
+        "removed_by_reason": {code: int(removed_by_reason[code]) for code in reason_order},
+        "issue_counts": {code: int(count) for code, count in issue_counts.items()},
+        "precursor_ppm_threshold": threshold, "rdkit_version": rdBase.rdkitVersion,
+        "mass_range": list(mass_range) if mass_range is not None else None,
+    }
+    df_canonicalized.attrs["canonicalization_summary"] = summary
+    if verbose:
+        print(f"Canonicalization: input={summary['input_spectra']}, retained={summary['output_spectra']}, removed={summary['dropped_spectra']} spectra.")
+        for code in reason_order:
+            print(f"  {code}: {summary['removed_by_reason'][code]} removed spectra.")
+        print(f"  retained_needs_review: {retained_needs_review} spectra; Canonicalize fallback used.")
+        print("Structure exclusion categories may overlap; removed totals count each spectrum only once.")
+    if return_issues:
+        return df_canonicalized, pd.DataFrame(issue_records, columns=issue_columns)
+    return df_canonicalized
 
 
-def split_by_structure(
-    df_merge: pd.DataFrame,
-    test_size: float = 0.05,
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Split labeled spectra into training and local test sets by structure.
-
-    Keep all usable spectra with the same 'canonicalized_inchikey14'
-    in one partition, regardless of their library, adduct, collision
-    energy, or fingerprint differences. Sample test structures from
-    sorted unique keys using a local NumPy generator with seed 42.
+def build_all_libs_fingerprints(
+    df_canonicalized: pd.DataFrame,
+    *,
+    smiles_col: str = "canonicalize_smiles",
+    show_progress: bool = True,
+    verbose: bool = True,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Attach packed Morgan fingerprints to individual canonicalized spectra.
 
     Parameters
     ----------
-    df_merge : pandas.DataFrame
-        One spectrum per row, normally returned by merge_fingerprints.
-        Requires 'canonicalized_inchikey14' and 'fingerprint'. Structure
-        keys are expected to be strings. A row is usable when neither
-        of these two cells is missing; other columns do not affect
-        eligibility. Missing-label rows are excluded from both sets,
-        even when other rows of the same structure are usable.
-    test_size : float, default 0.05
-        Requested fraction of distinct usable structures assigned to
-        the local test set, not the fraction of spectra. Must be a
-        finite real number strictly between 0 and 1; booleans are
-        rejected. The test structure count is
-        ceil(number_of_usable_structures * test_size). At least one
-        structure must remain in each partition.
+    df_canonicalized : pandas.DataFrame
+        Cleaned, canonicalized spectrum rows. Requires only smiles_col;
+        structure keys are optional and are never used to combine records.
+        All input rows are considered, including status='needs_review'.
+    smiles_col : str, default 'canonicalize_smiles'
+        Column containing the already canonicalized SMILES strings. Strings
+        are parsed and sanitized but are not canonicalized again. Both
+        successes and failures are cached per distinct string for this call.
+    show_progress : bool, default True
+        Display progress over spectrum rows. RDKit messages are suppressed
+        during processing so they do not interrupt tqdm.
+    verbose : bool, default True
+        Print spectrum input/output/drop counts and unique-string counts.
 
     Returns
     -------
-    df_train : pandas.DataFrame
-        Usable spectra assigned to training. Preserves all original
-        columns, index labels and names, and relative input row order.
-    df_test : pandas.DataFrame
-        Usable spectra assigned to the local test set, with the same
-        preservation rules. No structure key occurs in both sets.
-    df_split : pandas.DataFrame
-        One row per distinct usable structure, sorted by key, with a
-        new RangeIndex and columns 'canonicalized_inchikey14' and
-        'split'. The latter contains 'train' or 'test'. Structures
-        with no usable spectra do not appear in this mapping.
+    df_fingerprinted : pandas.DataFrame
+        Successful input rows with a fingerprint column. Each cell is an
+        immutable bytes object of exactly 256 bytes, encoding a 2048-bit
+        binary Morgan fingerprint with numpy.packbits(bitorder='big').
+        Radius is 2; chirality and count simulation are disabled.
 
-    Raises
-    ------
-    TypeError
-        If test_size is not a real number or is a boolean, or structure
-        keys cannot be deduplicated and sorted.
-    ValueError
-        If test_size is nonfinite or outside (0, 1), fewer than two
-        usable structures remain, or rounding the test count leaves
-        no training structures. Empty input also raises this error.
-    KeyError
-        If a required column is missing.
+        Original row order, index labels (including duplicates), status and
+        all other columns are preserved. If fingerprint already exists,
+        it is recomputed and replaced only in the returned copy. Each
+        spectrum stays one row, even when keys or fingerprints are equal.
+        attrs['fingerprint_config'] records encoding/generator settings and
+        attrs['fingerprint_summary'] records JSON-serializable counts.
+    df_issues : pandas.DataFrame
+        One row per excluded spectrum, in input order. Contains original
+        row_position and row_index, ingest_lib, field, issue_code, severity,
+        action, message, smiles, canonicalize_inchikey14 and stage. Optional
+        metadata is missing when absent from the input. Repeated failed
+        strings have separate issue rows but are processed only once.
+        Empty outputs retain their full column schemas.
 
     Notes
     -----
-    Only cell-level missingness is checked. This function does not
-    validate key format, fingerprint length, binary values, or missing
-    elements inside an array. It does not stratify by library, adduct,
-    or other metadata. Rounding and unequal spectrum counts per
-    structure mean the resulting spectrum fraction can differ from
-    test_size.
+    Requires RDKit 2026.03.3, matching canonicalize_all_libs_smiles. Missing,
+    empty, nonstring or unparseable SMILES and expected per-molecule RDKit
+    failures are excluded, never replaced with an all-zero label. Setup
+    errors, resource exhaustion and unexpected programming errors propagate.
+    The input is not modified and no files are saved automatically.
 
-    For the same usable key set, test_size, and NumPy environment,
-    structure assignments are reproducible even if input rows are
-    reordered. Changing the key set can change existing assignments;
-    save df_split to reuse a particular partition. The local generator
-    does not change NumPy's global random state.
-
-    Prints the excluded spectrum count and the structure/spectrum
-    counts of both partitions. The input is not modified. Duplicate
-    index labels and MultiIndex labels are preserved, so index labels
-    need not be disjoint across the outputs; structure keys are.
-    Nested objects, such as fingerprint arrays, are not deep-copied.
+    Packed bytes can be saved as a Parquet binary column. Before training,
+    decode them with numpy.unpackbits(numpy.frombuffer(value, dtype=uint8),
+    bitorder='big') to obtain 2048 binary values. spectrum_inputs performs
+    this conversion only for the current model batch.
     """
-    key_col = "canonicalized_inchikey14"
+    if not isinstance(df_canonicalized, pd.DataFrame):
+        raise TypeError("df_canonicalized must be a pandas DataFrame.")
+    if not df_canonicalized.columns.is_unique:
+        raise ValueError("DataFrame column names must be unique.")
+    if not isinstance(smiles_col, str) or not smiles_col.strip():
+        raise TypeError("smiles_col must be a nonempty string.")
+    if smiles_col not in df_canonicalized:
+        raise KeyError(f"Missing required column: {smiles_col!r}")
+    for name, value in (("show_progress", show_progress), ("verbose", verbose)):
+        if not isinstance(value, bool):
+            raise TypeError(f"{name} must be a boolean.")
+    if rdBase.rdkitVersion != "2026.03.3":
+        raise RuntimeError(f"RDKit 2026.03.3 is required; found {rdBase.rdkitVersion}.")
 
-    # Validate the structure fraction and required columns.
+    # Match the existing Morgan label definition; make the storage explicit.
+    fp_generator = rdFingerprintGenerator.GetMorganGenerator(
+        radius=2, fpSize=2048, includeChirality=False, countSimulation=False,
+    )
+    config = {
+        "fingerprint_type": "Morgan", "radius": 2, "fp_size": 2048,
+        "include_chirality": False, "count_simulation": False,
+        "bitorder": "big", "storage": "packed_bytes", "packed_size_bytes": 256,
+        "rdkit_version": rdBase.rdkitVersion, "smiles_column": smiles_col,
+    }
+
+    def fingerprint_one(smiles):
+        stage = "input"
+        try:
+            if not isinstance(smiles, str) or not smiles.strip():
+                raise ValueError("Canonical SMILES must be a nonempty string.")
+            stage = "parse"
+            molecule = Chem.MolFromSmiles(smiles)
+            if molecule is None or molecule.GetNumAtoms() == 0:
+                raise ValueError("Canonical SMILES could not be parsed as a molecule.")
+            stage = "fingerprint_generation"
+            bits = np.asarray(fp_generator.GetFingerprintAsNumPy(molecule))
+            if bits.shape != (2048,) or bits.dtype.kind not in "buif" or not ((bits == 0) | (bits == 1)).all():
+                raise ValueError("Morgan fingerprint must contain exactly 2048 binary values.")
+            stage = "fingerprint_packing"
+            packed = np.packbits(bits.astype(np.uint8, copy=False), bitorder="big").tobytes()
+            if len(packed) != 256:
+                raise ValueError("Packed Morgan fingerprint must contain exactly 256 bytes.")
+            return packed, None, None, None
+        except (ValueError, RuntimeError, TypeError, OverflowError) as exc:
+            code = "invalid_smiles" if stage in {"input", "parse"} else "fingerprint_generation_failed"
+            return None, code, stage, f"{type(exc).__name__}: {exc}"
+
+    issue_columns = _ISSUE_COLUMNS + ["smiles", "canonicalize_inchikey14", "stage"]
+    columns = list(dict.fromkeys(
+        [smiles_col] + [name for name in ("ingest_lib", "canonicalize_inchikey14") if name in df_canonicalized]
+    ))
+    fp_cache, kept_positions, packed_values, issue_records = {}, [], [], []
+    removed_by_reason = Counter()
+    rows = df_canonicalized[columns].itertuples(index=True, name=None)
+    with rdBase.BlockLogs(), tqdm(
+        total=len(df_canonicalized), desc="Build packed fingerprints",
+        unit="spectrum", disable=not show_progress, leave=False,
+    ) as progress:
+        for position, values in enumerate(rows):
+            label, row = values[0], dict(zip(columns, values[1:]))
+            smiles = row[smiles_col]
+            if isinstance(smiles, str):
+                if smiles not in fp_cache:
+                    fp_cache[smiles] = fingerprint_one(smiles)
+                packed, code, stage, message = fp_cache[smiles]
+            else:
+                packed, code, stage, message = fingerprint_one(smiles)
+            if packed is None:
+                removed_by_reason[code] += 1
+                issue_records.append({
+                    "row_position": position, "row_index": label,
+                    "ingest_lib": row.get("ingest_lib"),
+                    "field": smiles_col if code == "invalid_smiles" else "fingerprint",
+                    "issue_code": code, "severity": "error", "action": "drop_spectrum",
+                    "message": message, "smiles": smiles,
+                    "canonicalize_inchikey14": row.get("canonicalize_inchikey14"),
+                    "stage": stage,
+                })
+            else:
+                kept_positions.append(position)
+                packed_values.append(packed)
+            progress.update(1)
+
+    # Object storage preserves all binary bytes, including trailing zero bytes.
+    df_fingerprinted = df_canonicalized.iloc[kept_positions].copy()
+    df_fingerprinted["fingerprint"] = _object_values(packed_values)
+    unique_successes = sum(result[0] is not None for result in fp_cache.values())
+    summary = {
+        "input_spectra": len(df_canonicalized), "output_spectra": len(df_fingerprinted),
+        "dropped_spectra": len(df_canonicalized) - len(df_fingerprinted),
+        "unique_smiles_strings_processed": len(fp_cache),
+        "unique_smiles_succeeded": unique_successes,
+        "unique_smiles_failed": len(fp_cache) - unique_successes,
+        "removed_by_reason": {
+            code: int(removed_by_reason[code])
+            for code in ("invalid_smiles", "fingerprint_generation_failed")
+        },
+    }
+    df_fingerprinted.attrs["fingerprint_config"] = config
+    df_fingerprinted.attrs["fingerprint_summary"] = summary
+    if verbose:
+        print(f"Fingerprints: input={summary['input_spectra']}, retained={summary['output_spectra']}, removed={summary['dropped_spectra']} spectra.")
+        print(f"  unique SMILES strings: {len(fp_cache)} processed, {unique_successes} successful, {summary['unique_smiles_failed']} failed.")
+        for code, count in summary["removed_by_reason"].items():
+            print(f"  {code}: {count} removed spectra.")
+    return df_fingerprinted, pd.DataFrame(issue_records, columns=issue_columns)
+
+
+def split_all_libs_by_structure(
+    df_fingerprinted: pd.DataFrame,
+    test_size: float = 0.05,
+    *,
+    seed: int = 42,
+    key_col: str = "canonicalize_inchikey14",
+    verbose: bool = True,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Split structures at random and globally shuffle both spectrum tables.
+
+    Parameters
+    ----------
+    df_fingerprinted : pandas.DataFrame
+        One labeled spectrum per row, normally returned by
+        build_all_libs_fingerprints. Requires key_col and fingerprint. Every
+        key must be a string of 14 uppercase ASCII letters; every fingerprint
+        must be a bytes object of exactly 256 bytes. Invalid rows raise an
+        error instead of being excluded. All other columns are preserved.
+    test_size : float, default 0.05
+        Fraction of distinct structure keys assigned to the local test set,
+        not the fraction of spectrum rows. Must be finite and strictly
+        between 0 and 1; booleans are rejected. The test structure count is
+        ceil(number_of_structures * test_size), with at least one structure
+        required in each partition. No automatic adjustment is made.
+    seed : int, default 42
+        Nonnegative integer random seed. Structure selection and the two
+        complete row shuffles use separate local NumPy random streams.
+        NumPy's global random state is not changed.
+    key_col : str, default 'canonicalize_inchikey14'
+        Structure grouping column. This default matches the preceding
+        all-library canonicalization function. A different column must be
+        selected explicitly; no column is renamed or chosen implicitly.
+    verbose : bool, default True
+        Print structure/spectrum counts and actual test fractions.
+
+    Returns
+    -------
+    df_train, df_test : pandas.DataFrame
+        Independently shuffled training and local test spectra. Every input
+        row occurs in exactly one partition, and no structure key occurs in
+        both. Original columns, values, index labels and index names are
+        preserved. Duplicate index labels and MultiIndex are allowed.
+        attrs['structure_split'] records JSON-serializable settings/counts
+        and the partition name. No issue table or split mapping is returned.
+
+    Notes
+    -----
+    Unique keys are sorted before random selection, so changing input row
+    order does not change structure assignments for the same key set,
+    test_size, seed and NumPy environment. Changing the seed or key set may
+    change assignments. Row order is randomized across each entire output,
+    not within small sequential buffers. Reordering the input may change
+    output row order even when structure assignments remain identical.
+
+    All spectra sharing a key stay together regardless of source, adduct,
+    collision energy, status or fingerprint differences. There is no source
+    stratification or guarantee of identical source proportions. Different
+    spectrum counts per structure can make the test spectrum fraction differ
+    from test_size. Fingerprints remain packed; their chemical correctness
+    is not recalculated or checked against the structure key or SMILES.
+
+    The input is not modified, and no files are saved automatically. Nested
+    peak arrays are not deep-copied; this function never changes their values.
+    Output index labels need not be disjoint when the input has duplicates;
+    the separation guarantee applies to structure keys and row positions.
+    """
+    if not isinstance(df_fingerprinted, pd.DataFrame):
+        raise TypeError("df_fingerprinted must be a pandas DataFrame.")
+    if not df_fingerprinted.columns.is_unique:
+        raise ValueError("DataFrame column names must be unique.")
+    if not isinstance(key_col, str) or not key_col.strip():
+        raise TypeError("key_col must be a nonempty string.")
+    missing = [name for name in (key_col, "fingerprint") if name not in df_fingerprinted]
+    if missing:
+        raise KeyError(f"Missing required columns: {missing}")
     if isinstance(test_size, bool) or not isinstance(test_size, Real):
         raise TypeError("test_size must be a real number, not a boolean.")
     if not np.isfinite(test_size) or not 0 < test_size < 1:
         raise ValueError("test_size must be finite and strictly between 0 and 1.")
+    if isinstance(seed, bool) or not isinstance(seed, Integral):
+        raise TypeError("seed must be a nonnegative integer, not a boolean.")
+    if seed < 0:
+        raise ValueError("seed must be nonnegative.")
+    if not isinstance(verbose, bool):
+        raise TypeError("verbose must be a boolean.")
 
-    required_columns = [key_col, "fingerprint"]
-    missing = [name for name in required_columns if name not in df_merge.columns]
-    if missing:
-        raise KeyError(f"Missing required columns: {missing}")
-
-    # Exclude only rows missing a structure key or fingerprint cell.
-    usable = df_merge[required_columns].notna().all(axis=1)
-    df_valid = df_merge.loc[usable]
-
-    n_excluded = int((~usable).sum())
-
-    # Sort unique keys so row order does not affect the sampled structures.
-    structure_keys = np.array(sorted(df_valid[key_col].unique()))
-
+    # Reject invalid inputs explicitly; splitting must not silently lose rows.
+    keys = df_fingerprinted[key_col]
+    valid_keys = keys.map(lambda value: isinstance(value, str) and re.fullmatch(r"[A-Z]{14}", value) is not None)
+    invalid_positions = np.flatnonzero(~valid_keys.to_numpy(dtype=bool))
+    if len(invalid_positions):
+        raise ValueError(
+            f"{key_col} must contain nonmissing 14-letter uppercase structure keys; "
+            f"{len(invalid_positions)} invalid rows, first row positions: {invalid_positions[:5].tolist()}."
+        )
+    valid_fingerprints = df_fingerprinted["fingerprint"].map(
+        lambda value: isinstance(value, bytes) and len(value) == 256
+    )
+    invalid_positions = np.flatnonzero(~valid_fingerprints.to_numpy(dtype=bool))
+    if len(invalid_positions):
+        raise ValueError(
+            "fingerprint must contain packed bytes of length 256; "
+            f"{len(invalid_positions)} invalid rows, first row positions: {invalid_positions[:5].tolist()}."
+        )
+    structure_keys = np.array(sorted(keys.unique()), dtype=object)
     n_structures = len(structure_keys)
-
     if n_structures < 2:
-        raise ValueError("At least two distinct structures with labels are required.")
-
-    # Round up the test count, requiring a nonempty training partition.
-    n_test = int(np.ceil(n_structures * test_size))
-
+        raise ValueError("At least two distinct structures are required for a train/test split.")
+    n_test = int(np.ceil(n_structures * float(test_size)))
     if n_test >= n_structures:
         raise ValueError("test_size leaves no training structures after rounding.")
 
-    # Use a local generator without altering NumPy's global random state.
-    rng = np.random.default_rng(42)
-    test_keys = rng.permutation(structure_keys)[:n_test]
+    # Independent streams separate structure assignments from spectrum shuffles.
+    structure_seed, train_seed, test_seed = np.random.SeedSequence(int(seed)).spawn(3)
+    structure_rng = np.random.default_rng(structure_seed)
+    selected_test_keys = structure_rng.permutation(structure_keys)[:n_test]
+    is_test = keys.isin(selected_test_keys).to_numpy(dtype=bool)
+    train_positions = np.random.default_rng(train_seed).permutation(np.flatnonzero(~is_test))
+    test_positions = np.random.default_rng(test_seed).permutation(np.flatnonzero(is_test))
+    df_train = df_fingerprinted.iloc[train_positions].copy()
+    df_test = df_fingerprinted.iloc[test_positions].copy()
 
-    # Boolean selection preserves row order and original index labels.
-    is_test = df_valid[key_col].isin(test_keys)
-
-    df_train = df_valid.loc[~is_test].copy()
-    df_test = df_valid.loc[is_test].copy()
-
-    # Record every usable structure's assignment for saving and reuse.
-    df_split = pd.DataFrame({key_col: structure_keys})
-    df_split["split"] = np.where(
-        df_split[key_col].isin(test_keys),
-        "test",
-        "train",
-    )
-
-    print(
-        "Excluded spectra with missing structure keys or fingerprints: "
-        f"{n_excluded:,}."
-    )
-    print(
-        f"Training set: {n_structures - n_test:,} structures, "
-        f"{len(df_train):,} spectra."
-    )
-    print(
-        f"Local test set: {n_test:,} structures, {len(df_test):,} spectra."
-    )
-
-    return df_train, df_test, df_split
-
-
-_SPECTRUM_INPUT_COLUMNS = (
-    "ms2_mzs", "ms2_normalized_intensities", "precursor_mz",
-    "adduct", "ionization_mode", "collision_energy_ev",
-)
-
-_SPECTRUM_ISSUE_COLUMNS = (
-    "path", "file_position", "row_index", "canonicalized_inchikey14",
-    "field", "issue_code", "severity", "action", "message",
-)
-
-_SPECTRUM_CONFIG_FIELDS = {
-    "feature_version", "adduct_to_id", "precursor_scale", "energy_scale",
-    "energy_count_scale", "include_quality_features", "max_peaks",
-    "fingerprint_size", "fourier_num_periods", "fourier_min_period",
-    "fourier_max_period", "metadata_features", "metadata_dim",
-}
-
-
-def _missing_scalar(value) -> bool:
-    """Recognize scalar missing values without testing array truth values."""
-    return bool(pd.api.types.is_scalar(value) and pd.isna(value))
-
-
-def _category_name(value, *, lower: bool = False) -> str:
-    """Normalize a string category, reserving an empty string for missing data."""
-    if _missing_scalar(value):
-        return ""
-    if not isinstance(value, str):
-        raise ValueError("Category must be a string or a missing scalar.")
-    name = value.strip()
-    return name.lower() if lower else name
-
-
-def _read_collision_energy(value) -> np.ndarray:
-    """Read an eV list; a missing scalar or an empty list means unknown energy."""
-    energy = np.empty(0, dtype=np.float64) if _missing_scalar(value) else np.asarray(value, dtype=np.float64)
-    if energy.ndim != 1 or not np.isfinite(energy).all() or (energy < 0).any():
-        raise ValueError("Energy must be a finite nonnegative 1-D sequence in eV.")
-    return energy
-
-
-def _metadata_feature_names(config: dict) -> list[str]:
-    """Describe the condition-feature order used by spectrum batches."""
-    names = ["precursor_mz_scaled", "adduct_unknown"]
-    names.extend(f"adduct_{name}" for name, _ in sorted(config["adduct_to_id"].items(), key=lambda item: item[1]))
-    names.extend([
-        "ion_mode_unknown", "ion_mode_positive", "ion_mode_negative",
-        "energy_mean_scaled", "energy_min_scaled", "energy_max_scaled",
-        "energy_count_scaled", "energy_missing",
-    ])
-    if config["include_quality_features"]:
-        names.extend(["base_peak_log10", "base_peak_missing", "peak_count_log1p"])
-    return names
-
-
-def _spectrum_config_signature(config: dict) -> str:
-    """Identify the complete feature configuration carried by model inputs."""
-    content = json.dumps(config, sort_keys=True, allow_nan=False).encode("utf-8")
-    return hashlib.sha256(content).hexdigest()
-
-
-def _spectrum_issue(row: dict, field: str, message: str, *, warning: bool = False) -> dict:
-    """Record a row-level issue without copying its peak or fingerprint arrays."""
-    return {
-        "path": row.get("path"),
-        "file_position": row.get("file_position"),
-        "row_index": row.get("row_index"),
-        "canonicalized_inchikey14": row.get("canonicalized_inchikey14"),
-        "field": field,
-        "issue_code": "unknown_category" if warning else "invalid_value",
-        "severity": "warning" if warning else "error",
-        "action": "use_unknown" if warning else "skip_spectrum",
-        "message": message,
-    }
-
-
-def _validate_spectrum_metadata_config(config: dict) -> dict:
-    """Validate the peak, condition and Fourier settings and return the adduct map."""
-    if not isinstance(config, dict):
-        raise TypeError("config must be a dictionary returned by fit_feature_config.")
-    version = config.get("feature_version")
-    if isinstance(version, bool) or not isinstance(version, Integral) or version != 3:
-        raise ValueError("Unsupported feature configuration; regenerate it with fit_feature_config.")
-    missing = _SPECTRUM_CONFIG_FIELDS - config.keys()
-    if missing:
-        raise KeyError(f"Missing feature configuration fields: {sorted(missing)}")
-    unexpected = config.keys() - _SPECTRUM_CONFIG_FIELDS
-    if unexpected:
-        raise ValueError(f"Unexpected feature configuration fields: {sorted(unexpected, key=str)}. Regenerate with fit_feature_config.")
-    adduct_map = config["adduct_to_id"]
-    if not isinstance(adduct_map, dict):
-        raise ValueError("adduct_to_id must be a dictionary.")
-    if any(
-        not isinstance(name, str) or not name or name != name.strip()
-        for name in adduct_map
-    ):
-        raise ValueError("Adduct labels must be nonempty, whitespace-trimmed strings.")
-    ids = list(adduct_map.values())
+    # Check coverage and structure isolation on the actual returned partitions.
+    train_keys = set(df_train[key_col].unique())
+    test_keys = set(df_test[key_col].unique())
     if (
-        any(isinstance(i, bool) or not isinstance(i, Integral) for i in ids)
-        or sorted(ids) != list(range(1, len(ids) + 1))
+        train_keys & test_keys
+        or train_keys | test_keys != set(structure_keys)
+        or len(train_keys) != n_structures - n_test
+        or len(test_keys) != n_test
+        or len(df_train) + len(df_test) != len(df_fingerprinted)
     ):
-        raise ValueError("Adduct IDs must be consecutive integers starting at 1.")
-
-    for name in ("precursor_scale", "energy_scale", "energy_count_scale", "fourier_min_period", "fourier_max_period"):
-        value = config[name]
-        if (
-            isinstance(value, bool) or not isinstance(value, Real)
-            or not np.isfinite(value) or value <= 0
-        ):
-            raise ValueError(f"{name} must be a finite positive real number.")
-    for name in ("max_peaks", "fingerprint_size", "fourier_num_periods", "metadata_dim"):
-        value = config[name]
-        if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
-            raise ValueError(f"{name} must be a positive integer.")
-    if config["fingerprint_size"] != 2048:
-        raise ValueError("This pipeline requires 2048-bit Morgan fingerprints.")
-    if config["fourier_min_period"] > config["fourier_max_period"]:
-        raise ValueError("fourier_min_period must not exceed fourier_max_period.")
-    if not isinstance(config["include_quality_features"], bool):
-        raise ValueError("include_quality_features must be a boolean.")
-    names = _metadata_feature_names(config)
-    if config["metadata_dim"] != len(names):
-        raise ValueError("metadata_dim must agree with the metadata configuration.")
-    if config["metadata_features"] != names:
-        raise ValueError("metadata_features must agree with the encoded column order.")
-    return adduct_map
-
-
-def _encode_spectrum_metadata(
-    out: np.ndarray, precursor: float, adduct, ion_mode, raw_energy, config: dict,
-    *, base_peak_intensity=None, peak_count: int = 0,
-) -> None:
-    """Write scaled precursor, adduct, ion mode, and eV features to a zeroed row."""
-    adduct_map = config["adduct_to_id"]
-    mode_start = 1 + len(adduct_map) + 1
-    adduct_name = _category_name(adduct)
-    mode_name = _category_name(ion_mode, lower=True)
-    out[0] = precursor / config["precursor_scale"]
-    out[1 + adduct_map.get(adduct_name, 0)] = 1
-    out[mode_start + {"positive": 1, "negative": 2}.get(mode_name, 0)] = 1
-
-    energy = _read_collision_energy(raw_energy)
-    energy_start = mode_start + 3
-    if energy.size:
-        out[energy_start:energy_start + 5] = (
-            energy.mean() / config["energy_scale"],
-            energy.min() / config["energy_scale"],
-            energy.max() / config["energy_scale"],
-            energy.size / config["energy_count_scale"],
-            0,
-        )
-    else:
-        out[energy_start + 4] = 1
-
-    if config["include_quality_features"]:
-        if _missing_scalar(base_peak_intensity):
-            out[-2] = 1
-        else:
-            base_peak = float(base_peak_intensity)
-            if not np.isfinite(base_peak) or base_peak <= 0:
-                raise ValueError("base_peak_intensity must be finite and positive, or missing.")
-            out[-3] = np.log10(base_peak)
-        out[-1] = np.log1p(peak_count)
-
-
-def fit_feature_config(
-    df_train: pd.DataFrame | str | Path,
-    *,
-    read_batch_size: int = 4096,
-    include_quality_features: bool = True,
-) -> dict:
-    """Configure peak and Fourier features using the training adduct vocabulary.
-
-    Parameters
-    ----------
-    df_train : pandas.DataFrame, str or pathlib.Path
-        Nonempty training table or training Parquet path. Only the 'adduct'
-        column is read. Nonempty, whitespace-trimmed string labels enter the
-        vocabulary; malformed labels are excluded and reported later by
-        validate_spectra. Fingerprints and peak arrays are not loaded here.
-    read_batch_size : int, default 4096
-        Maximum rows per Arrow read when df_train is a Parquet path.
-    include_quality_features : bool, default True
-        Append log10(base_peak_intensity), its missing flag, and log1p of
-        the original peak count. False omits these three quality features.
-
-    Returns
-    -------
-    config : dict
-        JSON-serializable version-3 peak, condition and Fourier settings.
-        'adduct_to_id' maps sorted, case-sensitive training labels to IDs
-        starting at 1.
-        ID 0 is reserved for missing or unseen labels, including when the
-        entire training column is missing. 'precursor_scale', 'energy_scale',
-        and 'energy_count_scale' default to 2000, 100, and 10 respectively.
-        'metadata_features' names every metadata column. 'metadata_dim' is
-        len(adduct_to_id) + 13 with quality features, or + 10 without them.
-        The defaults are max_peaks=127 and fingerprint_size=2048.
-        Fourier settings describe 32 log-spaced periods from 0.01 to 1000;
-        SpectrumFourierEncoder applies them to unscaled m/z values. Default
-        outputs have 129 peak features and 64 + metadata_dim condition
-        features. 'precursor_scale' only scales the additional scalar in
-        metadata; it does not change Fourier periods or filter peak m/z.
-
-    Raises
-    ------
-    KeyError
-        If 'adduct' is missing.
-    TypeError
-        If df_train has an unsupported type or include_quality_features
-        is not a boolean.
-    ValueError
-        If the training table is empty or read_batch_size is invalid.
-
-    Notes
-    -----
-    Only the adduct vocabulary is learned from the data. Scaling constants
-    are fixed. Save the returned configuration and reuse it for every training
-    batch, validation, local testing, and inference. Earlier configuration
-    versions must be regenerated rather than combined with version-3 batches.
-    """
-    if isinstance(read_batch_size, bool) or not isinstance(read_batch_size, Integral) or read_batch_size < 1:
-        raise ValueError("read_batch_size must be a positive integer.")
-    if not isinstance(include_quality_features, bool):
-        raise TypeError("include_quality_features must be a boolean.")
-
-    names = set()
-    row_count = 0
-
-    def collect_labels(values):
-        nonlocal row_count
-        row_count += len(values)
-        names.update(value.strip() for value in values if isinstance(value, str) and value.strip())
-
-    if isinstance(df_train, pd.DataFrame):
-        if "adduct" not in df_train:
-            raise KeyError("Missing required columns: ['adduct']")
-        collect_labels(df_train["adduct"])
-    elif isinstance(df_train, (str, Path)):
-        import pyarrow.parquet as pq
-
-        with pq.ParquetFile(df_train) as parquet:
-            if "adduct" not in parquet.schema_arrow.names:
-                raise KeyError("Missing required columns: ['adduct']")
-            for batch in parquet.iter_batches(batch_size=int(read_batch_size), columns=["adduct"]):
-                collect_labels(batch.column(0).to_pylist())
-    else:
-        raise TypeError("df_train must be a DataFrame or a Parquet path.")
-    if not row_count:
-        raise ValueError("Cannot fit feature configuration on an empty training table.")
-
-    names = sorted(names)
-    adduct_to_id = {name: i for i, name in enumerate(names, start=1)}
-
-    config = {
-        "feature_version": 3,
-        "adduct_to_id": adduct_to_id,
-        "precursor_scale": 2000.0,
-        "energy_scale": 100.0,
-        "energy_count_scale": 10.0,
-        "include_quality_features": include_quality_features,
-        "max_peaks": 127,
-        "fingerprint_size": 2048,
-        "fourier_num_periods": 32,
-        "fourier_min_period": 0.01,
-        "fourier_max_period": 1000.0,
+        raise RuntimeError("Structure split failed coverage or train/test separation checks.")
+    summary = {
+        "key_col": key_col, "seed": int(seed), "test_size": float(test_size),
+        "input_spectra": len(df_fingerprinted), "n_structures": n_structures,
+        "train_structures": len(train_keys), "test_structures": len(test_keys),
+        "train_spectra": len(df_train), "test_spectra": len(df_test),
+        "test_structure_fraction": n_test / n_structures,
+        "test_spectrum_fraction": len(df_test) / len(df_fingerprinted),
     }
-    config["metadata_features"] = _metadata_feature_names(config)
-    config["metadata_dim"] = len(config["metadata_features"])
-    return config
+    df_train.attrs["structure_split"] = {**summary, "partition": "train"}
+    df_test.attrs["structure_split"] = {**summary, "partition": "test"}
+    if verbose:
+        print(f"Training set: {len(train_keys):,} structures, {len(df_train):,} spectra.")
+        print(f"Local test set: {len(test_keys):,} structures, {len(df_test):,} spectra.")
+        print(f"Test fractions: structures={summary['test_structure_fraction']:.2%}, spectra={summary['test_spectrum_fraction']:.2%}; seed={int(seed)}. Both partitions globally shuffled.")
+    return df_train, df_test
 
 
-def _inspect_spectrum(row: dict, config: dict, *, include_targets: bool) -> tuple[dict | None, list[dict]]:
-    """Validate independent fields, collecting all detected issues for one row."""
-    issues = []
-
-    def check(field, operation):
-        try:
-            return operation()
-        except (KeyError, TypeError, ValueError, FloatingPointError, OverflowError) as exc:
-            issues.append(_spectrum_issue(row, field, f"{type(exc).__name__}: {exc}"))
-            return None
-
-    def read_mz():
-        values = np.asarray(row["ms2_mzs"], dtype=np.float64)
-        if values.ndim != 1 or not values.size or not np.isfinite(values).all() or (values <= 0).any():
-            raise ValueError("Fragment m/z must be a nonempty finite positive 1-D array.")
-        if (values > np.finfo(np.float32).max).any():
-            raise ValueError("Fragment m/z cannot be represented as float32.")
-        return values
-
-    def read_intensity():
-        values = np.asarray(row["ms2_normalized_intensities"], dtype=np.float64)
-        if (
-            values.ndim != 1 or not values.size or not np.isfinite(values).all()
-            or (values < 0).any() or (values > 1 + 1e-6).any()
-        ):
-            raise ValueError("Normalized intensities must be a nonempty finite 1-D array in [0, 1].")
-        if not (values > 0).any():
-            raise ValueError("Expected at least one positive-intensity peak.")
-        return values
-
-    def read_precursor():
-        value = float(row["precursor_mz"])
-        if not np.isfinite(value) or value <= 0 or value > np.finfo(np.float32).max:
-            raise ValueError("precursor_mz must be positive, finite, and representable as float32.")
-        return value
-
-    def read_target():
-        values = np.asarray(row["fingerprint"])
-        if values.shape != (2048,) or values.dtype.kind not in "buif" or not ((values == 0) | (values == 1)).all():
-            raise ValueError("fingerprint must contain exactly 2048 binary values.")
-        return values
-
-    def read_quality():
-        value = row.get("base_peak_intensity")
-        if not _missing_scalar(value):
-            value = float(value)
-            if not np.isfinite(value) or value <= 0:
-                raise ValueError("base_peak_intensity must be finite and positive, or missing.")
-        return value
-
-    with np.errstate(over="raise", invalid="raise", divide="raise"):
-        mz = check("ms2_mzs", read_mz)
-        intensity = check("ms2_normalized_intensities", read_intensity)
-        if mz is not None and intensity is not None and len(mz) != len(intensity):
-            issues.append(_spectrum_issue(row, "peaks", "m/z and intensity arrays must have equal lengths."))
-        precursor = check("precursor_mz", read_precursor)
-        adduct = check("adduct", lambda: _category_name(row["adduct"]))
-        mode = check("ionization_mode", lambda: _category_name(row["ionization_mode"], lower=True))
-        check("collision_energy_ev", lambda: _read_collision_energy(row["collision_energy_ev"]))
-        if config["include_quality_features"]:
-            check("base_peak_intensity", read_quality)
-        fingerprint = check("fingerprint", read_target) if include_targets else None
-
-        for field, value, vocabulary in (
-            ("adduct", adduct, config["adduct_to_id"]),
-            ("ionization_mode", mode, {"positive", "negative"}),
-        ):
-            if value and value not in vocabulary:
-                issues.append(_spectrum_issue(
-                    row, field, f"Unseen category {value[:100]!r}; using the unknown slot.", warning=True,
-                ))
-
-        if any(issue["severity"] == "error" for issue in issues):
-            return None, issues
-
-        metadata = np.zeros(len(_metadata_feature_names(config)), dtype=np.float32)
-
-        def encode_metadata():
-            _encode_spectrum_metadata(
-                metadata, precursor, adduct, mode, row["collision_energy_ev"], config,
-                base_peak_intensity=row.get("base_peak_intensity"), peak_count=len(mz),
-            )
-            if not np.isfinite(metadata).all():
-                raise ValueError("Encoded metadata contain a nonfinite value.")
-
-        check("metadata", encode_metadata)
-        if any(issue["severity"] == "error" for issue in issues):
-            return None, issues
-
-    prepared = dict(row)
-    prepared.update(ms2_mzs=mz, ms2_normalized_intensities=intensity,
-                    precursor_mz=precursor, encoded_metadata=metadata)
-    if include_targets:
-        prepared["fingerprint"] = fingerprint
-    return prepared, issues
-
-
-def iter_spectra(
-    path: str | Path,
-    *,
-    read_batch_size: int = 256,
-    include_targets: bool = True,
-) -> Iterator[dict]:
-    """Stream individual MS/MS spectra from a Parquet file in file order.
-
-    Parameters
-    ----------
-    path : str or pathlib.Path
-        Parquet file containing paired peak arrays, precursor_mz, adduct,
-        ionization_mode, and collision_energy_ev.
-    read_batch_size : int, default 256
-        Maximum rows per Arrow read. Model batches may have a different size.
-    include_targets : bool, default True
-        Read the fingerprint column for supervised training or validation.
-        Set to False when reading an unlabeled prediction file.
-
-    Yields
-    ------
-    spectrum : dict
-        The six input fields, row_index, and optionally fingerprint, all from
-        the same row. row_index is the saved pandas index label, or the
-        zero-based file position if the file has no stored index. Also includes
-        the absolute path and zero-based file_position, which is unique even
-        when saved index labels repeat. If present, base_peak_intensity and
-        canonicalized_inchikey14 are read. The structure key is for sampling
-        and association only. Instrument, source, SMILES, and original energy
-        columns are never read. This function reads rows without validating
-        them; validate_spectra and collate_spectra perform the input checks.
-
-    Raises
-    ------
-    KeyError
-        If the file is missing a requested column.
-    ValueError
-        If read_batch_size is not a positive integer.
-    """
-    import pyarrow.parquet as pq
-
-    if (
-        isinstance(read_batch_size, bool) or not isinstance(read_batch_size, Integral)
-        or read_batch_size < 1
-    ):
-        raise ValueError("read_batch_size must be a positive integer.")
-    if not isinstance(include_targets, bool):
-        raise TypeError("include_targets must be a boolean.")
-
-    columns = list(_SPECTRUM_INPUT_COLUMNS)
-    if include_targets:
-        columns.append("fingerprint")
-
-    resolved_path = str(Path(path).resolve())
-    with pq.ParquetFile(resolved_path) as parquet:
-        schema = parquet.schema_arrow
-        missing = [name for name in columns if name not in schema.names]
-        if missing:
-            raise KeyError(f"Missing required columns: {missing}")
-
-        columns.extend(name for name in ("base_peak_intensity", "canonicalized_inchikey14") if name in schema.names)
-
-        # A pandas RangeIndex may exist only in the file's schema metadata.
-        index_columns = (schema.pandas_metadata or {}).get("index_columns", [])
-        has_index_field = any(isinstance(col, str) for col in index_columns)
-        range_info = next((col for col in index_columns if isinstance(col, dict)), {})
-        index_start = range_info.get("start", 0)
-        index_step = range_info.get("step", 1)
-        file_position = 0
-        fields = ["row_index", *columns]
-
-        for record_batch in parquet.iter_batches(
-            batch_size=int(read_batch_size), columns=columns, use_pandas_metadata=True,
-        ):
-            frame = record_batch.to_pandas()
-            if not has_index_field:
-                start = index_start + file_position * index_step
-                frame.index = pd.RangeIndex(start, start + len(frame) * index_step, index_step)
-            for offset, row in enumerate(frame[columns].itertuples(index=True, name=None)):
-                record = dict(zip(fields, row))
-                record.update(path=resolved_path, file_position=file_position + offset)
-                yield record
-            file_position += len(frame)
-
-
-def collate_spectra(
-    spectra: Sequence[dict],
-    config: dict,
-    *,
-    max_peaks: int | None = None,
-    include_targets: bool | None = None,
-    errors: str = "collect",
-) -> dict:
-    """Pad variable-length peak lists and build a Transformer batch on CPU.
-
-    Parameters
-    ----------
-    spectra : sequence of dict
-        Rows from iter_spectra, in input order. Invalid spectra are recorded
-        and skipped as whole rows; individual invalid peaks are not repaired.
-    config : dict
-        Configuration from fit_feature_config on the training set. Only the
-        metadata vocabulary, scaling constants, quality settings, and peak cap
-        are used. No structure keys or fingerprints enter the feature tensors.
-    max_peaks : int or None, default None
-        Keep at most this many peaks per spectrum. Higher intensity takes
-        priority; ties at the cutoff favor the original peak order. Retained
-        peaks are returned in ascending m/z order. None uses config['max_peaks'],
-        which defaults to 127 and reserves one additional condition position.
-    include_targets : bool or None, default None
-        True requires a valid fingerprint on every retained row; False builds
-        prediction inputs. None enables targets if any input row contains the
-        fingerprint key. A missing or invalid target never becomes all zeros.
-    errors : {'collect', 'raise'}, default 'collect'
-        Collect all detected row issues in df_issues and retain valid rows.
-        'raise' stops at the first invalid spectrum for debugging. Invalid
-        configuration or function arguments always raise immediately.
-
-    Returns
-    -------
-    batch : dict
-        CPU tensors with B spectra and L retained peaks in the longest row:
-
-        * peaks: float32 (B, L, 3). Each peak contains fragment m/z,
-          sqrt(intensity / full-spectrum maximum), and signed precursor m/z
-          minus fragment m/z. Padded peaks contain zeros.
-        * metadata: float32 (B, metadata_dim). Columns match
-          config['metadata_features']. Quality
-          features use the original peak count before the top-peak cap.
-        * padding_mask: bool (B, L + 1). The leading False reserves a
-          precursor token for the model. True marks a padded fragment.
-        * targets: float32 (B, 2048) containing binary Morgan fingerprints,
-          or None for an unlabeled batch.
-        * precursor_mz: float32 (B,), unscaled for the model's Fourier encoder.
-        * row_indices, file_positions, structure_keys: lists aligned with B,
-          used only for association, sampling, and prediction aggregation.
-        * df_issues: one row per detected field issue, including file position,
-          original index, field, severity, action, and message. Unseen nonempty
-          categories generate warnings and use the unknown slot. Missing
-          categories, energy lists, or base-peak intensity use their documented
-          unknown/missing encodings and are not errors.
-        * feature_config_signature: identifies the vocabulary and encoding
-          settings, allowing the Fourier encoder to reject mismatched inputs.
-
-        When no valid spectra remain, peaks has shape (0, 0, 3), metadata
-        (0, metadata_dim), and padding_mask (0, 1). Keep df_issues and skip
-        model execution for that batch. Empty issue tables retain their schema.
-
-    Raises
-    ------
-    ValueError
-        If configuration or arguments are invalid, or errors='raise' and a row
-        contains invalid peaks, metadata, or a malformed target. Row errors
-        include row_index when available.
-    """
-    import torch
-
-    _validate_spectrum_metadata_config(config)
-    if errors not in {"collect", "raise"}:
-        raise ValueError("errors must be 'collect' or 'raise'.")
-    if include_targets is not None and not isinstance(include_targets, bool):
-        raise TypeError("include_targets must be a boolean or None.")
-    max_peaks = config["max_peaks"] if max_peaks is None else max_peaks
-    if isinstance(max_peaks, bool) or not isinstance(max_peaks, Integral) or max_peaks < 1:
-        raise ValueError("max_peaks must be a positive integer.")
-
-    has_targets = any(isinstance(row, dict) and "fingerprint" in row for row in spectra) if include_targets is None else include_targets
-    metadata_dim = len(_metadata_feature_names(config))
-    accepted, peak_lists, issue_records = [], [], []
-
-    with np.errstate(over="raise", invalid="raise", divide="raise"):
-        for i, row in enumerate(spectra):
-            if not isinstance(row, dict):
-                issue = _spectrum_issue({"row_index": i}, "row", "Spectrum must be a dictionary.")
-                if errors == "raise":
-                    raise ValueError(f"Spectrum at index {i!r}: {issue['message']}")
-                issue_records.append(issue)
-                continue
-            row = dict(row)
-            row.setdefault("row_index", i)
-            prepared, issues = _inspect_spectrum(row, config, include_targets=has_targets)
-            issue_records.extend(issues)
-            if prepared is None:
-                if errors == "raise":
-                    detail = "; ".join(issue["message"] for issue in issues if issue["severity"] == "error")
-                    raise ValueError(f"Spectrum at index {row['row_index']!r}: {detail}")
-                continue
-            try:
-                mz = prepared["ms2_mzs"]
-                intensity = prepared["ms2_normalized_intensities"]
-                precursor = prepared["precursor_mz"]
-                maximum = intensity.max()
-
-                # Use one set of indices for m/z, intensity and mass difference.
-                if len(mz) > max_peaks:
-                    strongest = np.argsort(-intensity, kind="stable")[:max_peaks]
-                    keep = np.sort(strongest)
-                    mz, intensity = mz[keep], intensity[keep]
-                order = np.argsort(mz, kind="stable")
-                mz = mz[order]
-                encoded_peaks = np.column_stack((
-                    mz, np.sqrt(intensity[order] / maximum), precursor - mz,
-                )).astype(np.float32)
-                if not np.isfinite(encoded_peaks).all():
-                    raise ValueError("Encoded peaks contain a nonfinite value.")
-            except (KeyError, TypeError, ValueError, FloatingPointError, OverflowError) as exc:
-                if errors == "raise":
-                    raise ValueError(f"Spectrum at index {row['row_index']!r}: {exc}") from exc
-                issue_records.append(_spectrum_issue(row, "peaks", f"{type(exc).__name__}: {exc}"))
-                continue
-            peak_lists.append(encoded_peaks)
-            accepted.append(prepared)
-
-    # Prepend only the mask slot; the model constructs the precursor token.
-    batch_size = len(accepted)
-    length = max(map(len, peak_lists), default=0)
-    peaks = np.zeros((batch_size, length, 3), dtype=np.float32)
-    padding_mask = np.ones((batch_size, length + 1), dtype=bool)
-    for i, spectrum_peaks in enumerate(peak_lists):
-        count = len(spectrum_peaks)
-        peaks[i, :count] = spectrum_peaks
-        padding_mask[i, :count + 1] = False
-
-    metadata = np.stack([row["encoded_metadata"] for row in accepted]) if accepted else np.empty((0, metadata_dim), dtype=np.float32)
-    targets = None
-    if has_targets:
-        targets = np.stack([row["fingerprint"] for row in accepted]).astype(np.float32) if accepted else np.empty((0, 2048), dtype=np.float32)
-
-    return {
-        "peaks": torch.from_numpy(peaks),
-        "metadata": torch.from_numpy(metadata),
-        "padding_mask": torch.from_numpy(padding_mask),
-        "targets": torch.from_numpy(targets) if has_targets else None,
-        "precursor_mz": torch.tensor([row["precursor_mz"] for row in accepted], dtype=torch.float32),
-        "row_indices": [row["row_index"] for row in accepted],
-        "file_positions": [row.get("file_position") for row in accepted],
-        "structure_keys": [row.get("canonicalized_inchikey14") for row in accepted],
-        "df_issues": pd.DataFrame(issue_records, columns=_SPECTRUM_ISSUE_COLUMNS),
-        "feature_config_signature": _spectrum_config_signature(config),
-    }
-
-
-def validate_spectra(
-    path: str | Path | pd.DataFrame,
-    config: dict,
-    *,
-    read_batch_size: int = 256,
-    include_targets: bool = True,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Audit a Parquet spectrum file and collect all row-level input issues.
-
-    Parameters
-    ----------
-    path : str, pathlib.Path or pandas.DataFrame
-        Parquet file accepted by iter_spectra, or an already loaded table.
-        Peak arrays and fingerprints are checked in small batches. For a
-        DataFrame, file_position means its zero-based positional row number.
-    config : dict
-        Configuration fitted on the training set with fit_feature_config.
-    read_batch_size : int, default 256
-        Maximum rows per Arrow read and per validation batch.
-    include_targets : bool, default True
-        Validate 2048-bit fingerprints as well as model inputs. Set to False
-        for an unlabeled prediction file.
-
-    Returns
-    -------
-    df_valid : pandas.DataFrame
-        Lightweight index of usable spectra, in file order. Columns are
-        file_position, row_index, and canonicalized_inchikey14. Spectra with
-        warnings remain usable; spectra with row-level errors are excluded.
-        No peak arrays, encoded tensors, or fingerprints are retained.
-    df_issues : pandas.DataFrame
-        All issues reported by collate_spectra, including warnings. Columns
-        are path, file_position, row_index, canonicalized_inchikey14, field,
-        issue_code, severity, action, and message, even when the table is
-        empty. attrs contains n_rows, n_valid, and n_skipped counts.
-
-        For file inputs, both tables store a source_file identity in attrs: resolved path,
-        file size, and modification time in nanoseconds. Keep these attrs
-        when passing df_valid to iter_spectra_batches.
-
-    Raises
-    ------
-    ValueError
-        If the configuration or read_batch_size is invalid, or the file
-        changes during validation.
-    KeyError
-        If the Parquet schema is missing required input columns.
-
-    Notes
-    -----
-    Row-level problems are collected without printing or interrupting the
-    scan. File access, schema, and configuration errors still raise. Memory
-    holds one encoded batch, the lightweight valid-row index, and the issue
-    records. Run this audit once before training rather than every epoch.
-    """
-    if (
-        isinstance(read_batch_size, bool)
-        or not isinstance(read_batch_size, Integral)
-        or read_batch_size < 1
-    ):
-        raise ValueError("read_batch_size must be a positive integer.")
-
-    collate_spectra([], config, include_targets=include_targets)
-    if isinstance(path, pd.DataFrame):
-        positions, indices, keys, issue_frames = [], [], [], []
-        for batch in iter_dataframe_batches(
-            path, config, batch_size=read_batch_size, include_targets=include_targets,
-        ):
-            positions.extend(batch["file_positions"])
-            indices.extend(batch["row_indices"])
-            keys.extend(batch["structure_keys"])
-            if not batch["df_issues"].empty:
-                issue_frames.append(batch["df_issues"])
-        df_valid = pd.DataFrame({
-            "file_position": pd.Series(positions, dtype="int64"),
-            "row_index": pd.Series(indices, dtype=object),
-            "canonicalized_inchikey14": pd.Series(keys, dtype=object),
-        })
-        df_issues = pd.concat(issue_frames, ignore_index=True) if issue_frames else pd.DataFrame(columns=_SPECTRUM_ISSUE_COLUMNS)
-        df_issues.attrs.update(n_rows=len(path), n_valid=len(df_valid), n_skipped=len(path) - len(df_valid))
-        return df_valid, df_issues
-
-    resolved_path = Path(path).resolve()
-    before = resolved_path.stat()
-    identity = {
-        "path": str(resolved_path),
-        "size": before.st_size,
-        "mtime_ns": before.st_mtime_ns,
-    }
-    valid_positions, valid_indices, valid_keys = [], [], []
-    issue_frames = []
-    pending = []
-    n_rows = 0
-    spectra = iter_spectra(
-        resolved_path, read_batch_size=read_batch_size,
-        include_targets=include_targets,
-    )
-    try:
-        for spectrum in spectra:
-            n_rows += 1
-            pending.append(spectrum)
-            if len(pending) == read_batch_size:
-                batch = collate_spectra(pending, config, include_targets=include_targets)
-                valid_positions.extend(batch["file_positions"])
-                valid_indices.extend(batch["row_indices"])
-                valid_keys.extend(batch["structure_keys"])
-                if not batch["df_issues"].empty:
-                    issue_frames.append(batch["df_issues"])
-                pending.clear()
-        if pending:
-            batch = collate_spectra(pending, config, include_targets=include_targets)
-            valid_positions.extend(batch["file_positions"])
-            valid_indices.extend(batch["row_indices"])
-            valid_keys.extend(batch["structure_keys"])
-            if not batch["df_issues"].empty:
-                issue_frames.append(batch["df_issues"])
-    finally:
-        spectra.close()
-
-    after = resolved_path.stat()
-    if (after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
-        raise ValueError("The spectrum file changed during validation; audit it again.")
-
-    df_valid = pd.DataFrame({
-        "file_position": pd.Series(valid_positions, dtype="int64"),
-        "row_index": pd.Series(valid_indices, dtype=object),
-        "canonicalized_inchikey14": pd.Series(valid_keys, dtype=object),
-    })
-    df_issues = (
-        pd.concat(issue_frames, ignore_index=True)
-        if issue_frames else pd.DataFrame(columns=_SPECTRUM_ISSUE_COLUMNS)
-    )
-    df_valid.attrs["source_file"] = identity.copy()
-    df_issues.attrs.update(
-        source_file=identity.copy(), n_rows=n_rows,
-        n_valid=len(df_valid), n_skipped=n_rows - len(df_valid),
-    )
-    return df_valid, df_issues
-
-
-def iter_dataframe_batches(
+def extra_cleaning(
     df: pd.DataFrame,
-    config: dict,
     *,
-    batch_size: int = 32,
-    include_targets: bool = True,
-    sampling: str = "all",
-    seed: int = 42,
-    epoch: int = 0,
-) -> Iterator[dict]:
-    """Build checked batches directly from an already loaded spectrum table.
+    show_progress: bool = False,
+    verbose: bool = True,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+    """Apply additional resolution, adduct and collision-energy rules.
 
     Parameters
     ----------
     df : pandas.DataFrame
-        Table with the same input fields as iter_spectra. Does not need a
-        unique index. The table and its peak/label arrays are not modified.
-    config : dict
-        Feature configuration fitted on the training data.
-    batch_size : int, default 32
-        Maximum input rows per batch; invalid rows may reduce the output size.
-    include_targets : bool, default True
-        Require and validate the 2048-bit fingerprint column.
-    sampling : {'all', 'structure'}, default 'all'
-        'all' visits every row in order. 'structure' selects one row uniformly
-        per canonicalized_inchikey14, then shuffles only the selected row
-        positions. Missing or invalid structure keys are recorded and excluded.
-        Use 'all' for a complete input audit before any structure sampling.
-    seed, epoch : int, default 42, 0
-        Nonnegative values defining a local reproducible sampling generator.
+        Already cleaned, canonicalized and fingerprinted spectra. Requires
+        is_low_resolution, adduct, instrument_type and collision_energy_ev.
+        Resolution flags must be bool values, including numpy.bool_; missing
+        flags, numeric flags and strings raise rather than being guessed.
+        Optional collision_energy_orig supplies method text only; its numbers
+        and collision_energy_orig_units are never used as energy values.
+        Structure and fingerprint columns are preserved without recomputation
+        and are not required for these metadata-only operations.
+    show_progress : bool, default False
+        Display a tqdm progress bar over input spectrum rows.
+    verbose : bool, default True
+        Print input/output/removal counts and retained-row modification counts.
 
-    Yields
-    ------
-    batch : dict
-        Output of collate_spectra, including df_issues. row_indices preserve
-        original labels, including tuples and duplicates; file_positions are
-        zero-based positions in this DataFrame, not positions in a source file.
-        A batch containing only invalid input still exposes its issue table.
+    Returns
+    -------
+    df_extra_cleaned : pandas.DataFrame
+        Retained input rows in original order, with only adduct and
+        collision_energy_ev potentially changed. Original indices, including
+        duplicates and MultiIndex, other columns and attrs are preserved.
+        CID energy is set to scalar np.nan, never an empty list or zero.
+    df_issues : pandas.DataFrame
+        Original row_position/row_index, ingest_lib if available, field,
+        issue_code, severity, action and message. Every matched exclusion,
+        retained adduct rename and energy change is recorded. Explicit HCD
+        overriding trap/CID evidence is recorded as a keep_spectrum exception.
+        One spectrum can have several issue rows; issue count is not drop count.
+    summary : dict
+        Integer input_spectra, output_spectra and unique dropped_spectra, plus
+        per-reason exclusion counts. Exclusion reasons are checked independently
+        on all input rows and may overlap. Renames and collision-energy counts
+        cover retained rows only. cid_spectra includes already-missing energies;
+        collision_energy_cleared counts only nonmissing values changed to NaN.
+        collision_energy_missing_normalized counts missing representations such
+        as None or an empty list converted to NaN, excluding existing NaN.
 
     Notes
     -----
-    This function is for a DataFrame already in memory. For large source
-    files, use iter_spectra_batches on the Parquet path instead of loading
-    the entire table merely to call this function. No random augmentation,
-    instrument, source-library, or original-energy features are used.
+    Remove rows already marked is_low_resolution=True; resolution is not
+    re-inferred from the instrument or peak precision. Remove all adducts with
+    absolute charge greater than one, molecule count greater than one, and
+    bare singly charged monomers [M]+/[M]-. Missing/unparseable adducts are
+    removed and reported. Equivalent net elemental signatures are recognized.
+
+    Only the ten spellings in _EXTRA_ADDUCT_SPELLINGS are standardized.
+    Other parseable singly charged, non-bare monomers keep their input spelling.
+    Elemental equivalence preserves charge and molecule count; mass equality
+    is not used to merge annotations. Earlier adduct provenance is untouched.
+
+    Energy precedence follows the requested dataset policy: explicit HCD text
+    keeps the existing eV value, even on a trap or when CID is also mentioned.
+    Otherwise explicit CID (including SORI CID) clears it on any instrument.
+    With neither marker, ITFT, QIT-FT, IT-TOF/ITTOF, LTQ, literal ion-trap names
+    and standalone IT/QIT/LIT clear it. Generic Orbitrap, Hybrid FT, QFT,
+    Q-Exactive, other instruments and unknown names keep their existing value.
+    These fallback names are a chosen policy, not proof of the activation mode.
+    Missing energy is never filled from the original annotation.
+
+    The input is not modified. No peak filtering, renormalization, grouping,
+    mass/structure/fingerprint calculation, data split, training or file saving
+    occurs. Nested peak arrays remain shared but are never edited here. Apply
+    this function before fitting feature configuration/preparing training; an
+    earlier prepared object must be rebuilt after changing these input rows.
     """
     if not isinstance(df, pd.DataFrame):
         raise TypeError("df must be a pandas DataFrame.")
-    if isinstance(batch_size, bool) or not isinstance(batch_size, Integral) or batch_size < 1:
-        raise ValueError("batch_size must be a positive integer.")
-    if not isinstance(include_targets, bool):
-        raise TypeError("include_targets must be a boolean.")
-    for name, value in (("seed", seed), ("epoch", epoch)):
-        if isinstance(value, bool) or not isinstance(value, Integral) or value < 0:
-            raise ValueError(f"{name} must be a nonnegative integer.")
-    if sampling not in {"all", "structure"}:
-        raise ValueError("sampling must be 'all' or 'structure'.")
-    collate_spectra([], config, include_targets=include_targets)
-    columns = list(_SPECTRUM_INPUT_COLUMNS)
-    if include_targets:
-        columns.append("fingerprint")
-    if sampling == "structure":
-        columns.append("canonicalized_inchikey14")
-    missing = [column for column in columns if column not in df]
+    if not df.columns.is_unique:
+        raise ValueError("DataFrame column names must be unique.")
+    for name, value in (("show_progress", show_progress), ("verbose", verbose)):
+        if not isinstance(value, bool):
+            raise TypeError(f"{name} must be a boolean.")
+    columns = ["is_low_resolution", "adduct", "instrument_type", "collision_energy_ev"]
+    missing = [name for name in columns if name not in df]
     if missing:
         raise KeyError(f"Missing required columns: {missing}")
-    columns.extend(name for name in ("base_peak_intensity", "canonicalized_inchikey14") if name in df and name not in columns)
-
-    key_issues = []
-    positions = range(len(df))
-    if sampling == "structure":
-        groups = {}
-        for position, key in enumerate(df["canonicalized_inchikey14"]):
-            if not isinstance(key, str) or not key.strip():
-                key_issues.append(_spectrum_issue(
-                    {"file_position": position, "row_index": df.index[position],
-                     "canonicalized_inchikey14": None},
-                    "canonicalized_inchikey14", "Structure sampling requires a nonempty string key.",
-                ))
-                continue
-            groups.setdefault(key, []).append(position)
-        rng = np.random.default_rng(np.random.SeedSequence([int(seed), int(epoch)]))
-        positions = [groups[key][int(rng.integers(len(groups[key])))] for key in sorted(groups)]
-        rng.shuffle(positions)
-
-    for start in range(0, len(positions), int(batch_size)):
-        selected = list(positions[start:start + int(batch_size)])
-        rows = []
-        for position, values in zip(selected, df.iloc[selected][columns].itertuples(index=True, name=None)):
-            row = dict(zip(columns, values[1:]))
-            row.update(row_index=values[0], file_position=position, path=None)
-            rows.append(row)
-        batch = collate_spectra(rows, config, include_targets=include_targets)
-        if key_issues:
-            batch["df_issues"] = pd.concat([
-                pd.DataFrame(key_issues, columns=_SPECTRUM_ISSUE_COLUMNS), batch["df_issues"],
-            ], ignore_index=True)
-            key_issues.clear()
-        yield batch
-    if key_issues:
-        batch = collate_spectra([], config, include_targets=include_targets)
-        batch["df_issues"] = pd.DataFrame(key_issues, columns=_SPECTRUM_ISSUE_COLUMNS)
-        yield batch
-
-
-def _cache_spectrum_for_shuffle(spectrum: dict) -> tuple[dict, bool]:
-    """Detach one selected row and losslessly pack its valid binary target."""
-    cached, packed_target = {}, False
-    for name, value in spectrum.items():
-        if name == "fingerprint":
-            try:
-                target = np.asarray(value)
-            except (TypeError, ValueError):
-                target = None
-            if (
-                target is not None and target.shape == (2048,)
-                and target.dtype.kind in "buif"
-                and ((target == 0) | (target == 1)).all()
-            ):
-                cached[name] = np.packbits(target.astype(np.uint8, copy=False))
-                packed_target = True
-                continue
-        # Retaining an Arrow-backed NumPy view would pin the entire read
-        # batch. Invalid targets keep their original values for collate's
-        # issue collection; casting or packing them could conceal errors.
-        cached[name] = value.copy() if isinstance(value, np.ndarray) else value
-    return cached, packed_target
-
-
-def iter_spectra_batches(
-    path: str | Path,
-    config: dict,
-    *,
-    batch_size: int = 32,
-    read_batch_size: int = 256,
-    include_targets: bool = True,
-    df_index: pd.DataFrame | None = None,
-    sampling: str = "all",
-    seed: int = 42,
-    epoch: int = 0,
-    shuffle_buffer_size: int | None = None,
-    show_progress: bool = False,
-) -> Iterator[dict]:
-    """Build checked batches with global shuffling for structure sampling.
-
-    Parameters
-    ----------
-    path : str or pathlib.Path
-        Parquet spectrum file accepted by iter_spectra.
-    config : dict
-        Configuration fitted on the training set with fit_feature_config.
-    batch_size : int, default 32
-        Maximum sampled input rows per model batch. A batch may contain fewer
-        usable rows when validation excludes a spectrum, or at end of file.
-    read_batch_size : int, default 256
-        Maximum rows per Arrow read, independent of model batch_size.
-    include_targets : bool, default True
-        Read and validate fingerprints. Set to False for unlabeled inference.
-    df_index : pandas.DataFrame or None, default None
-        Optional lightweight row index returned by validate_spectra. Its
-        file_position column must contain unique integer positions in this
-        file. The stored source_file identity is checked when present.
-        Structure sampling also requires canonicalized_inchikey14 values
-        that are nonempty strings. No peak arrays or labels are needed here.
-    sampling : {'all', 'structure'}, default 'all'
-        'all' returns every selected row in file order. Without df_index,
-        every file row is selected. 'structure' requires df_index and chooses
-        one spectrum uniformly within each structure for this epoch. Every
-        indexed structure appears once before row-level validation, so no
-        model batch contains two spectra from the same indexed structure.
-        All selected spectra are cached, then globally shuffled before any
-        model batch is yielded, regardless of their order in the file.
-    seed : int, default 42
-        Nonnegative seed used only for structure sampling and global shuffle.
-    epoch : int, default 0
-        Nonnegative epoch number. Increment it each epoch to change the
-        reproducible spectrum selection and shuffle without changing the
-        global NumPy random state.
-    shuffle_buffer_size : int or None, default None
-        Deprecated compatibility argument. A positive integer is accepted but
-        ignored: structure sampling always uses a global shuffle. It no
-        longer limits memory or changes the order. 'all' never shuffles.
-    show_progress : bool, default False
-        Display a tqdm bar while caching the selected spectra for this epoch.
-        No cache or cache progress bar is used for sampling='all'.
-
-    Yields
-    ------
-    batch : dict
-        The dictionary returned by collate_spectra, including tensors,
-        row_indices, file_positions, structure_keys, and df_issues. A batch
-        whose rows are all invalid is still yielded with zero valid spectra
-        so its issue records are not lost. Inspect the batch size before
-        sending it to a model. The final partial batch is also yielded.
-
-    Raises
-    ------
-    TypeError
-        If df_index is not a DataFrame when supplied.
-    ValueError
-        If sizes, sampling, seed, epoch, row positions, structure keys, or a
-        saved file identity are invalid or inconsistent with the input file.
-    KeyError
-        If df_index or the Parquet schema lacks a required column.
-
-    Notes
-    -----
-    Structure sampling scans Parquet once in read_batch_size chunks, caching
-    only this epoch's selected spectra in CPU memory. The first model batch
-    follows completion of this scan. Valid binary targets occupy 256 bytes
-    each while cached and are restored to 2048 values when batching. Peak
-    arrays are unchanged. Cache entries are released as they are consumed;
-    nothing is saved to disk. Memory scales with the number and lengths of
-    selected spectra, not a fixed shuffle buffer. Read-batch size does not
-    affect selection or shuffle order. 'all' remains a streaming reader.
-    Exhaust or explicitly close this generator to release files and cache.
-    """
-    import pyarrow.parquet as pq
-
-    for name, value in (
-        ("batch_size", batch_size), ("read_batch_size", read_batch_size),
-    ):
-        if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
-            raise ValueError(f"{name} must be a positive integer.")
-    if shuffle_buffer_size is not None and (
-        isinstance(shuffle_buffer_size, bool)
-        or not isinstance(shuffle_buffer_size, Integral) or shuffle_buffer_size < 1
-    ):
-        raise ValueError("shuffle_buffer_size must be a positive integer or None.")
-    if not isinstance(show_progress, bool):
-        raise TypeError("show_progress must be a boolean.")
-    for name, value in (("seed", seed), ("epoch", epoch)):
-        if isinstance(value, bool) or not isinstance(value, Integral) or value < 0:
-            raise ValueError(f"{name} must be a nonnegative integer.")
-    if sampling not in ("all", "structure"):
-        raise ValueError("sampling must be 'all' or 'structure'.")
-    if df_index is not None and not isinstance(df_index, pd.DataFrame):
-        raise TypeError("df_index must be a pandas DataFrame or None.")
-    if sampling == "structure" and df_index is None:
-        raise ValueError("Structure sampling requires df_index from validate_spectra.")
-
-    collate_spectra([], config, include_targets=include_targets)
-    resolved_path = Path(path).resolve()
-    file_stat = resolved_path.stat()
-    with pq.ParquetFile(resolved_path) as parquet:
-        n_file_rows = parquet.metadata.num_rows
-
-    rng = np.random.default_rng(np.random.SeedSequence([int(seed), int(epoch)]))
-    selected_positions = None
-    if df_index is not None:
-        required = ["file_position"]
-        if sampling == "structure":
-            required.append("canonicalized_inchikey14")
-        missing = [name for name in required if name not in df_index.columns]
-        if missing:
-            raise KeyError(f"Missing row-index columns: {missing}")
-        saved_identity = df_index.attrs.get("source_file")
-        if saved_identity is not None:
-            if (
-                not isinstance(saved_identity, dict)
-                or not isinstance(saved_identity.get("path"), str)
-                or Path(saved_identity["path"]) != resolved_path
-                or saved_identity.get("size") != file_stat.st_size
-                or saved_identity.get("mtime_ns") != file_stat.st_mtime_ns
-            ):
-                raise ValueError("df_index does not identify the current spectrum file.")
-
-        positions = df_index["file_position"].tolist()
-        if any(
-            isinstance(position, bool) or not isinstance(position, Integral)
-            or position < 0 or position >= n_file_rows
-            for position in positions
-        ):
-            raise ValueError("file_position values must be integers within the file's row range.")
-        if len(set(positions)) != len(positions):
-            raise ValueError("df_index contains duplicate file_position values.")
-
-        if sampling == "structure":
-            keys = df_index["canonicalized_inchikey14"]
-            if any(not isinstance(key, str) or not key.strip() for key in keys):
-                raise ValueError("Structure sampling requires nonempty string structure keys.")
-            selected_positions = set()
-            groups = df_index.groupby("canonicalized_inchikey14", sort=True)["file_position"]
-            for _, group in groups:
-                group_positions = np.sort(group.to_numpy(dtype=np.int64))
-                selected_positions.add(int(group_positions[rng.integers(len(group_positions))]))
-        else:
-            selected_positions = set(positions)
-        if not selected_positions:
-            return
-
-    spectra = iter_spectra(
-        resolved_path, read_batch_size=read_batch_size,
-        include_targets=include_targets,
+    columns.extend(name for name in ("collision_energy_orig", "ingest_lib") if name in df)
+    records, retained, adducts, energies = [], [], [], []
+    counter_names = (
+        "dropped_low_resolution", "dropped_multicharged_adduct",
+        "dropped_multimer_adduct", "dropped_bare_molecular_ion", "dropped_invalid_adduct",
+        "adduct_renamed", "retained_other_adduct", "retained_explicit_hcd",
+        "hcd_exceptions", "cid_spectra", "collision_energy_cleared",
+        "collision_energy_cleared_explicit_cid", "collision_energy_cleared_ion_trap",
+        "collision_energy_already_missing", "collision_energy_missing_normalized",
     )
-    pending, selected_cache = [], []
-    try:
-        if sampling == "structure":
-            # A bounded local shuffle cannot mix sources stored in large
-            # contiguous blocks. Retain this epoch's selected rows first,
-            # then permute the complete selection before yielding a batch.
-            with tqdm(
-                total=len(selected_positions), desc=f"Cache epoch {epoch + 1}",
-                unit="spectrum", disable=not show_progress, leave=False,
-                dynamic_ncols=True, mininterval=0.5,
-            ) as progress:
-                try:
-                    for spectrum in spectra:
-                        if spectrum["file_position"] not in selected_positions:
-                            continue
-                        selected_positions.remove(spectrum["file_position"])
-                        selected_cache.append(_cache_spectrum_for_shuffle(spectrum))
-                        progress.update(1)
-                        if not selected_positions:
-                            break
-                    if selected_positions:
-                        raise ValueError("Some selected file positions were not read from Parquet.")
-                finally:
-                    spectra.close()
+    counts = dict.fromkeys(counter_names, 0)
 
-            # The cache was filled in file order. Its global permutation is
-            # independent of Arrow read sizes and the obsolete buffer limit.
-            for cache_position in rng.permutation(len(selected_cache)):
-                spectrum, packed_target = selected_cache[int(cache_position)]
-                selected_cache[int(cache_position)] = None
-                if packed_target:
-                    spectrum["fingerprint"] = np.unpackbits(spectrum["fingerprint"])
-                pending.append(spectrum)
-                if len(pending) == batch_size:
-                    yield collate_spectra(pending, config, include_targets=include_targets)
-                    pending.clear()
-            if pending:
-                yield collate_spectra(pending, config, include_targets=include_targets)
-            return
+    def issue(position, row, field, code, action, message, severity="info"):
+        records.append({
+            "row_position": position, "row_index": df.index[position],
+            "ingest_lib": row.get("ingest_lib"), "field": field, "issue_code": code,
+            "severity": severity, "action": action, "message": message,
+        })
 
-        for spectrum in spectra:
-            if selected_positions is not None:
-                if spectrum["file_position"] not in selected_positions:
-                    continue
-                selected_positions.remove(spectrum["file_position"])
+    rows = df[columns].itertuples(index=False, name=None)
+    with tqdm(total=len(df), desc="Extra cleaning", unit="spectrum",
+              disable=not show_progress, dynamic_ncols=True, mininterval=0.5) as progress:
+        for position, values in enumerate(rows):
+            row = dict(zip(columns, values))
+            flag = row["is_low_resolution"]
+            if not isinstance(flag, (bool, np.bool_)):
+                raise ValueError(f"is_low_resolution at row position {position} must be a nonmissing boolean.")
+            drop = bool(flag)
+            if flag:
+                counts["dropped_low_resolution"] += 1
+                issue(position, row, "is_low_resolution", "low_resolution", "drop_spectrum",
+                      "Removed spectrum already marked is_low_resolution=True.")
+            original_adduct = row["adduct"]
+            try:
+                if not isinstance(original_adduct, str) or _missing_metadata(original_adduct):
+                    raise ValueError("A nonmissing parseable adduct string is required.")
+                reasons, adduct = _extra_adduct_info(original_adduct)
+            except (ValueError, TypeError, OverflowError) as exc:
+                drop = True
+                counts["dropped_invalid_adduct"] += 1
+                issue(position, row, "adduct", "invalid_adduct", "drop_spectrum",
+                      f"Cannot classify adduct {original_adduct!r}: {exc}", "warning")
+            else:
+                for reason in reasons:
+                    drop = True
+                    counts[f"dropped_{reason}"] += 1
+                    issue(position, row, "adduct", reason, "drop_spectrum",
+                          f"Removed adduct {original_adduct!r}: {reason}.")
+            if drop:
+                progress.update(1)
+                continue
 
-            pending.append(spectrum)
-            if len(pending) == batch_size:
-                yield collate_spectra(pending, config, include_targets=include_targets)
-                pending.clear()
-            if selected_positions is not None and not selected_positions:
-                break
+            if adduct != original_adduct:
+                counts["adduct_renamed"] += 1
+                issue(position, row, "adduct", "adduct_standardized", "rename_adduct",
+                      f"Standardized equivalent adduct {original_adduct!r} to {adduct!r}.")
+            counts["retained_other_adduct"] += int(adduct not in _EXTRA_ADDUCT_SPELLINGS)
+            instrument = row["instrument_type"]
+            original_energy = row.get("collision_energy_orig")
+            rule, hcd_exception = _extra_collision_rule(
+                instrument if isinstance(instrument, str) else "",
+                original_energy if isinstance(original_energy, str) else "",
+            )
+            energy = row["collision_energy_ev"]
+            if rule == "explicit_hcd":
+                counts["retained_explicit_hcd"] += 1
+                if hcd_exception:
+                    counts["hcd_exceptions"] += 1
+                    issue(position, row, "collision_energy_ev", "explicit_hcd_energy_retained", "keep_spectrum",
+                          f"Explicit HCD in {original_energy!r} takes precedence over trap/CID evidence; existing eV value retained.")
+            elif rule in {"explicit_cid", "ion_trap"}:
+                counts["cid_spectra"] += 1
+                empty_sequence = (
+                    isinstance(energy, (list, tuple, np.ndarray))
+                    and getattr(energy, "ndim", 1) > 0 and len(energy) == 0
+                )
+                was_missing = _missing_metadata(energy) or empty_sequence
+                was_nan = isinstance(energy, (float, np.floating)) and np.isnan(energy)
+                if was_missing:
+                    counts["collision_energy_already_missing"] += 1
+                    counts["collision_energy_missing_normalized"] += int(not was_nan)
+                else:
+                    counts["collision_energy_cleared"] += 1
+                    counts[f"collision_energy_cleared_{rule}"] += 1
+                if not was_nan:
+                    issue(position, row, "collision_energy_ev", "cid_energy_set_missing", "set_missing",
+                          f"Set collision_energy_ev={energy!r} to NaN by {rule}; instrument_type={instrument!r}, collision_energy_orig={original_energy!r}. Original numbers were not converted to eV.")
+                energy = np.nan
+            retained.append(position)
+            adducts.append(adduct)
+            energies.append(energy)
+            progress.update(1)
 
-        if pending:
-            yield collate_spectra(pending, config, include_targets=include_targets)
-    finally:
-        spectra.close()
-        selected_cache.clear()
-        pending.clear()
+    df_extra_cleaned = df.iloc[retained].copy()
+    df_extra_cleaned["adduct"] = _object_values(adducts)
+    df_extra_cleaned["collision_energy_ev"] = _object_values(energies)
+    summary = {
+        "input_spectra": len(df), "output_spectra": len(df_extra_cleaned),
+        "dropped_spectra": len(df) - len(df_extra_cleaned), **counts,
+    }
+    if verbose:
+        print(f"Input spectra: {summary['input_spectra']:,}; retained: {summary['output_spectra']:,}; removed: {summary['dropped_spectra']:,}.")
+        for name in counter_names:
+            print(f"{name}: {counts[name]:,}.")
+        print("Exclusion reasons may overlap; removed totals count each spectrum once. Metadata modification counts cover retained spectra only.")
+    return df_extra_cleaned, pd.DataFrame(records, columns=_ISSUE_COLUMNS), summary

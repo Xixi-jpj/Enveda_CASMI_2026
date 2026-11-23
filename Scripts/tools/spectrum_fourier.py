@@ -8,7 +8,7 @@ from numbers import Integral, Real
 import torch
 from torch import nn
 
-from .cleaning import (
+from .spectrum_inputs import (
     _metadata_feature_names, _spectrum_config_signature,
     _validate_spectrum_metadata_config,
 )
@@ -76,7 +76,7 @@ class SpectrumFourierEncoder(nn.Module):
     Parameters
     ----------
     config : dict
-        Feature configuration fitted on the training data. Metadata column
+        Version-4 feature configuration fitted on the training data. Metadata column
         order and Fourier settings are copied so later edits cannot silently
         change this encoder's behavior.
 
@@ -85,8 +85,10 @@ class SpectrumFourierEncoder(nn.Module):
     Each peak becomes fragment Fourier features, its already transformed
     intensity, and signed-difference Fourier features: 64 + 1 + 64 = 129
     columns with the default periods. Each spectrum's conditions combine
-    precursor Fourier features and metadata: 64 + 32 = 96 columns for the
-    current training vocabulary. These are separate feature tensors, not a
+    precursor Fourier features and metadata: 64 + metadata_dim columns with
+    the default periods. The metadata excludes base-peak intensity and its
+    missing flag; its width depends on the adduct vocabulary and optional
+    peak-count feature. These are separate feature tensors, not a
     sequence of equal-width model tokens. This module has no trainable
     parameters, random initialization, learned layers, or checkpoint helpers.
     """
@@ -122,8 +124,8 @@ class SpectrumFourierEncoder(nn.Module):
         Parameters
         ----------
         batch : dict
-            Output from collate_spectra, iter_spectra_batches, or
-            iter_dataframe_batches. Required fields are peaks, metadata,
+            Output from collate_spectra or iter_dataframe_batches.
+            Required fields are peaks, metadata,
             precursor_mz, and padding_mask. Tensor inputs move to the device
             of the Fourier buffers. Intensity is already sqrt-normalized and
             is not transformed again. Padding must occur only at the end.

@@ -6,7 +6,7 @@
 
 | 模块 | 职责 |
 | --- | --- |
-| `Scripts/tools/cleaning.py` | 八库谱图清洗、SMILES 规范化、打包指纹、额外过滤和结构划分。 |
+| `Scripts/tools/cleaning.py` | 八库谱图清洗、SMILES 规范化、打包指纹、额外过滤、结构划分和 COCONUT 候选结构处理。 |
 | `Scripts/tools/spectrum_preparation.py` | DataFrame 训练准备、输入审计、标签统计和候选池构建。 |
 | `Scripts/tools/spectrum_inputs.py` | 从训练 DataFrame 拟合特征配置、检查逐谱输入、解包当前 batch 标签、组批和全局结构抽样。 |
 | `Scripts/tools/spectrum_fourier.py` | 对碎片 m/z、前体与碎片差值、前体 m/z 做 Fourier 编码。 |
@@ -99,6 +99,77 @@ print(df_extra_issues.to_string(index=False))
 `summary` 的 `input_spectra/output_spectra/dropped_spectra` 是输入、输出和去重后的删除张数。`dropped_low_resolution/dropped_multicharged_adduct/dropped_multimer_adduct/dropped_bare_molecular_ion/dropped_invalid_adduct` 按全部输入独立计数，原因可以重叠，不能相加当作删除总数。`adduct_renamed`、`collision_energy_cleared` 等修改数只统计最终保留的谱图。`cid_spectra` 包含本来就缺失的记录，`collision_energy_cleared` 仅统计非缺失值转 NaN，`collision_energy_missing_normalized` 统计 None/空列表等缺失表示转为 NaN。
 
 建议在结构划分之前调用。若对已有训练/验证表分别调用，应随后重新生成 `config` 和 `prepared`；删除数据或改写类别/条件后不要继续使用此前的准备结果。函数不修改传入表，不自动保存文件、不启动训练。
+
+## COCONUT 候选结构处理
+
+`tools.coconut_processing(df)` 接收 COCONUT CSV Lite 的 DataFrame，返回 `df_processed, df_issues`。该函数不需要谱图、adduct、前体 m/z 或模型，也不会自动保存文件。
+
+```python
+import pandas as pd
+import tools
+
+df_coconut = pd.read_csv(
+    '../Data/coconut_csv_lite-11-2026.csv',
+    usecols=['id', 'identifier', 'canonical_smiles', 'standard_inchi_key'],
+)
+df_processed, df_issues = tools.coconut_processing(
+    df_coconut,
+    mass_range=(100.0, 1500.0),
+    show_progress=True,
+    verbose=True,
+)
+print(df_processed.attrs['coconut_processing_summary'])
+print(df_processed[['identifier', 'canonicalize_smiles', 'canonicalize_exact_mass', 'source_count']].head())
+print(df_issues['issue_code'].value_counts())
+```
+
+也可直接传入已经读取的 `df_coconut`。函数只保留四个原始字段：`id`、`identifier`、`canonical_smiles`、`standard_inchi_key`。其中原始结构与键保留用于追溯，派生标签均来自处理后的结构；不要把原始 `canonical_smiles` 与处理后的质量/指纹混用。
+
+处理规则：
+
+1. 检查必需列、参数与 RDKit `2026.03.3`；缺失/非法 SMILES、虚拟原子或原始任一片段含自由基的记录删除并登记。
+2. 去除同位素标记并保留分子；显式氘/氚转为普通氢后按正常氢处理。清除原子映射编号。无对应标记时这些操作不改变结构。
+3. 多片段记录选择重原子数最多的含碳片段，去掉其余片段；并列使用固定 RDKit 版本的确定性规则。没有含碳片段则删除。这里的“有机”采用 RDKit 含碳启发式，不是另一个化学分类或盐字典。
+4. 单片段和选出的母体，只要净电荷非零，都用 `Uncharger(canonicalOrder=True, force=False, protonationOnly=True)` 尝试通过加/减质子中和；仍带电或仍多片段则删除。净零两性离子不额外中和。
+5. 复用训练标签的互变异构体处理，之后移除立体信息。枚举未完成时使用 `Canonicalize` 回退并保留，记录 `needs_review`。
+6. 从处理后的同一个结构计算 InChIKey14 和 `CalcExactMolWt` 精确质量，仅保留闭区间 `[100,1500]` Da；可以调整 `mass_range`，或用 `None` 禁用范围过滤。按唯一处理后 SMILES 缓存生成同规格的 2048 位 Morgan 指纹，以 `bitorder='big'` 打包成 256 字节 `bytes`。失败记录删除并审计，不填零标签。
+7. 仅合并 `(InChIKey14, fingerprint, exact_mass)` 都相同的记录，保留字典序最小的处理后 SMILES；再以原始 SMILES、原始行位置打破并列。质量也参与合并键，防止同键同指纹却质量不同的变体丢失。同一键下的不同指纹和质量变体全部保留，并登记到问题表；此函数不运行候选打分。
+
+输出新增列：
+
+| 列 | 含义 |
+| --- | --- |
+| `canonicalize_smiles` | 去标记、去盐、中和、互变异构体处理和去立体后的结构 |
+| `canonicalize_inchikey14` | 由处理后结构重新计算的 14 位键，不直接截取原始 `standard_inchi_key` |
+| `canonicalize_exact_mass` | 处理后中性母体精确质量，Da |
+| `fingerprint` | 256 字节打包 Morgan 指纹，与训练配置一致 |
+| `status` | 组内均成功为 `ok`；任一合并来源需枚举回退时为 `needs_review` |
+| `tautomer_status`、`num_tautomers` | 所选代表记录的枚举状态与枚举数量 |
+| `source_records` | 合并来源列表，每项有原始 `row_position` 及上述四个原始字段，重复来源也保留 |
+| `source_count` | 来源列表长度 |
+
+输出四个原始字段和 DataFrame 索引取自所选代表记录；各组按在输入中首次出现的顺序输出。非合并记录的来源列表也有一项。输入表不修改，重复索引和 MultiIndex 通过原始行位置区别。
+
+`df_issues` 包括原始行位置/索引、四个来源字段、处理阶段、问题码、动作、说明及可用的派生结构信息。`drop_structure` 表示过滤；`transform_structure` 记录去标记/去盐/中和；`keep_structure` 用于保留的枚举回退或同键变体；`merge_structure` 表示来源并入代表记录。每条来源可以有多条日志，问题表行数不是删除数量。质量冲突会逐来源登记，不覆盖质量或默默选第一条。
+
+统计保存在 `df_processed.attrs['coconut_processing_summary']`：`dropped_rows` 是真正过滤的来源行数，`merged_rows` 是并入其他代表的来源行数，`output_rows` 是最终候选变体数，满足 `input_rows = dropped_rows + merged_rows + output_rows`。`source_count` 总和等于所有未过滤的来源行数。另有各原因计数、缓存处理数量、保留待复核变体数、质量冲突键数及指纹变体键数。`fingerprint_config` 属性保存指纹定义。
+
+处理时额外缓存最近一次相同 SMILES 的解析结果，向后续步骤提供独立的分子副本；不同字符串仍重新解析，保留原子顺序。该缓存只保留一个 RDKit 分子，不随库大小增长。最终合并改为读取列数组，单条记录的组不再重复选代表。互变异构体枚举及回退、去立体和质量过滤的顺序、最终指纹的解析方式均保持不变，调用参数和输出格式也不变。复杂分子的枚举仍可能占主要运行时间。
+
+需要检查某条合并来源或解包指纹时：
+
+```python
+import numpy as np
+
+# 仅在结果非空时查看第一条。
+if not df_processed.empty:
+    print(df_processed.iloc[0]['source_records'])
+    bits = np.unpackbits(
+        np.frombuffer(df_processed.iloc[0]['fingerprint'], dtype=np.uint8),
+        bitorder='big',
+    )
+    print(bits.shape)  # (2048,)
+```
 
 ## 已有训练表时的准备与训练
 

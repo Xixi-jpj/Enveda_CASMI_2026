@@ -608,7 +608,7 @@ def _molecule_element_counts(molecule) -> dict[str, int]:
 
 
 def _canonicalize_structure_for_spectrum(
-    smiles, enumerator, *, multi_fragment_policy: str,
+    smiles, enumerator, *, multi_fragment_policy: str, smiles_parser=None,
 ) -> dict:
     """Inspect a structure, then produce canonical structure metadata once.
 
@@ -616,6 +616,7 @@ def _canonicalize_structure_for_spectrum(
     tautomer processing. Partial enumeration uses Canonicalize on the original
     molecule as an explicit fallback and retains its outputs as needs_review.
     The caller controls RDKit log suppression and expands results to spectra.
+    An optional parser must preserve removeHs=False and return a private Mol.
     """
     if multi_fragment_policy not in {"drop", "keep"}:
         raise ValueError("multi_fragment_policy must be 'drop' or 'keep'.")
@@ -640,7 +641,8 @@ def _canonicalize_structure_for_spectrum(
         stage = "parse"
         parameters = Chem.SmilesParserParams()
         parameters.removeHs = False
-        molecule = Chem.MolFromSmiles(smiles, parameters)
+        parse = Chem.MolFromSmiles if smiles_parser is None else smiles_parser
+        molecule = parse(smiles, parameters)
         if molecule is None or molecule.GetNumAtoms() == 0:
             raise ValueError("SMILES could not be parsed as a nonempty molecule.")
 
@@ -1564,3 +1566,400 @@ def extra_cleaning(
             print(f"{name}: {counts[name]:,}.")
         print("Exclusion reasons may overlap; removed totals count each spectrum once. Metadata modification counts cover retained spectra only.")
     return df_extra_cleaned, pd.DataFrame(records, columns=_ISSUE_COLUMNS), summary
+
+
+def _prepare_coconut_parent(smiles, fragment_chooser, uncharger, *, smiles_parser=None) -> dict:
+    """Remove isotope labels, select an organic parent and neutralize its charge.
+
+    Explicit isotope hydrogens are retained during parsing, de-labeled and
+    then removed normally. Net-zero zwitterions are not uncharged. Radical
+    and dummy atoms anywhere in the input are rejected, including fragments
+    that would otherwise be discarded. An optional parser must return a private
+    molecule with removeHs=False so isotope/map removal cannot mutate a cache.
+    """
+    result = {"parent_smiles": None, "events": [], "code": None, "stage": None, "error": None}
+    stage = "input"
+    try:
+        if not isinstance(smiles, str) or not smiles.strip():
+            raise ValueError("canonical_smiles must be a nonempty string.")
+        stage = "parse"
+        parameters = Chem.SmilesParserParams()
+        parameters.removeHs = False
+        parse = Chem.MolFromSmiles if smiles_parser is None else smiles_parser
+        molecule = parse(smiles, parameters)
+        if molecule is None or molecule.GetNumAtoms() == 0:
+            raise ValueError("canonical_smiles could not be parsed as a nonempty molecule.")
+        stage = "structure_checks"
+        atoms = tuple(molecule.GetAtoms())
+        if any(atom.GetAtomicNum() == 0 for atom in atoms):
+            result["code"] = "dummy_atom"
+            raise ValueError("Structures with unspecified/dummy atoms are excluded.")
+        if any(atom.GetNumRadicalElectrons() for atom in atoms):
+            result["code"] = "radical_structure"
+            raise ValueError("Structures containing radical electrons are excluded.")
+
+        stage = "remove_isotopes"
+        isotopes = sum(atom.GetIsotope() != 0 for atom in atoms)
+        atom_maps = sum(atom.GetAtomMapNum() != 0 for atom in atoms)
+        for atom in atoms:
+            if atom.GetIsotope():
+                atom.SetIsotope(0)
+            if atom.GetAtomMapNum():
+                atom.SetAtomMapNum(0)
+        if isotopes:
+            result["events"].append(("isotope_labels_removed", f"Removed {isotopes} isotope labels; retained the unlabeled structure."))
+        if atom_maps:
+            result["events"].append(("atom_maps_removed", f"Removed {atom_maps} atom-map labels before canonicalization."))
+        stage = "remove_hydrogens"
+        molecule = Chem.RemoveHs(molecule)
+
+        stage = "fragment_selection"
+        fragments = Chem.GetMolFrags(molecule, asMols=True, sanitizeFrags=True)
+        if len(fragments) > 1:
+            if not any(atom.GetAtomicNum() == 6 for fragment in fragments for atom in fragment.GetAtoms()):
+                result["code"] = "no_organic_fragment"
+                raise ValueError("Multifragment structure has no carbon-containing organic parent.")
+            molecule = fragment_chooser.choose(molecule)
+            result["events"].append(("fragments_removed", f"Selected the largest carbon-containing fragment by heavy-atom count from {len(fragments)} fragments."))
+        if len(Chem.GetMolFrags(molecule)) != 1:
+            result["code"] = "multiple_fragments"
+            raise ValueError("Parent selection did not produce exactly one fragment.")
+
+        stage = "charge_neutralization"
+        charge = int(Chem.GetFormalCharge(molecule))
+        if charge:
+            molecule = uncharger.uncharge(molecule)
+            Chem.SanitizeMol(molecule)
+            remaining = int(Chem.GetFormalCharge(molecule))
+            if remaining:
+                result["code"] = "nonzero_net_charge"
+                raise ValueError(f"Parent remains charged after protonation/deprotonation: {charge:+d} -> {remaining:+d}.")
+            result["events"].append(("charge_neutralized", f"Neutralized parent formal charge {charge:+d} -> 0 by protonation/deprotonation."))
+        if len(Chem.GetMolFrags(molecule)) != 1:
+            result["code"] = "multiple_fragments"
+            raise ValueError("Neutralization produced multiple fragments.")
+        stage = "parent_output"
+        parent_smiles = Chem.MolToSmiles(molecule, canonical=True, isomericSmiles=True)
+        if not parent_smiles:
+            raise ValueError("Parent SMILES generation failed.")
+        result["parent_smiles"] = parent_smiles
+    except (ValueError, RuntimeError, TypeError, OverflowError) as exc:
+        result.update(
+            code=result["code"] or ("invalid_smiles" if stage in {"input", "parse"} else "parent_processing_failed"),
+            stage=stage, error=f"{type(exc).__name__}: {exc}",
+        )
+    return result
+
+
+def coconut_processing(
+    df: pd.DataFrame,
+    *,
+    mass_range: tuple[float, float] | None = (100.0, 1500.0),
+    show_progress: bool = True,
+    verbose: bool = True,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Prepare COCONUT candidate structures and merge identical label variants.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        COCONUT CSV Lite rows containing id, identifier, canonical_smiles and
+        standard_inchi_key. These four source columns are retained verbatim
+        from each representative row; other input columns are discarded.
+        The original InChIKey is provenance only, never a calculated label.
+    mass_range : tuple of float or None, default (100.0, 1500.0)
+        Inclusive minimum/maximum neutral-parent exact mass in Da, after
+        isotope removal, fragment selection, neutralization and tautomer
+        canonicalization. Finite bounds must satisfy 0 <= minimum <= maximum.
+        None disables mass filtering. Source molecular_weight is not used.
+    show_progress : bool, default True
+        Show structure and fingerprint progress. Processing uses local RDKit
+        log suppression so messages do not interrupt the progress bars.
+    verbose : bool, default True
+        Print input/output counts, filtered rows, merged rows, exclusions and
+        structure-key conflicts. Counts refer to source rows unless stated.
+
+    Returns
+    -------
+    df_processed : pandas.DataFrame
+        Four representative source columns, plus canonicalize_smiles,
+        canonicalize_inchikey14, canonicalize_exact_mass, status,
+        tautomer_status, num_tautomers, fingerprint, source_records and
+        source_count. The fingerprint is immutable bytes of length 256,
+        packing Morgan radius=2, 2048 binary bits, no chirality/count
+        simulation, with bitorder='big'. All labels derive from the same
+        processed structure. Original source SMILES/InChIKey are unchanged.
+
+        Merge only identical (calculated key, packed fingerprint, exact mass)
+        tuples. Distinct fingerprint OR mass variants of one key survive.
+        Within a merged group, choose the lexicographically smallest
+        (processed SMILES, source SMILES), breaking ties by source row position.
+        Source columns/index come from that representative. Groups retain
+        first-appearance order. source_records is an aligned list of dictionaries
+        with the four source fields and original row_position for every member,
+        including repeats. source_count is the length of that list.
+
+        status is needs_review if any member required incomplete-enumeration
+        fallback; tautomer_status/num_tautomers describe the representative.
+        attrs['coconut_processing_summary'] and attrs['fingerprint_config']
+        contain JSON-serializable counts and generator/storage settings.
+    df_issues : pandas.DataFrame
+        Original row_position/index and source fields, field, issue_code,
+        severity, action, message, stage and available calculated structure
+        fields. Actions are drop_structure, transform_structure,
+        keep_structure or merge_structure. All mass-conflicting source rows
+        are reported; fingerprint variants are retained and reported too.
+        A source row may have several records. Empty outputs keep their schema.
+
+    Notes
+    -----
+    Requires RDKit 2026.03.3. Canonical SMILES is not evidence that isotope,
+    stereo, charge or tautomer processing has already been performed.
+    Isotope labels are erased, not used to delete the molecule. Explicit D/T
+    becomes ordinary hydrogen and is removed normally. Atom maps are erased.
+    Radical/dummy-containing inputs are excluded before fragment selection.
+    For multifragment molecules, select the largest carbon-containing fragment
+    by heavy-atom count using RDKit's deterministic tie-breaking; reject inputs
+    with no carbon-containing fragment. Carbon-containing is RDKit's organic
+    heuristic, not a separate chemical classification or curated salt list.
+
+    Both single- and multifragment charged parents undergo protonation-only
+    Uncharger(canonicalOrder=True, force=False, protonationOnly=True). Residual
+    charge is excluded; net-zero zwitterions are not additionally uncharged.
+    Then reuse the spectrum-label tautomer rules: Enumerate/PickCanonical;
+    unfinished enumeration falls back to Canonicalize and is retained for
+    review. Remove stereochemistry after tautomer selection. No precursor,
+    adduct, spectra, model or training data are required.
+
+    Raw SMILES and processed-parent results are cached within this call;
+    packed fingerprints are computed once per distinct final SMILES by
+    build_all_libs_fingerprints. An additional single-entry parse cache reuses
+    only identical SMILES with identical parser settings, returning private
+    molecules. Atom order, tautomer processing and mass-filter order are
+    unchanged. Source merging reads columns without constructing whole rows.
+    Unexpected/resource errors propagate.
+    No input table is mutated, no files are written and no model is run.
+    """
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError("df must be a pandas DataFrame.")
+    if not df.columns.is_unique:
+        raise ValueError("DataFrame column names must be unique.")
+    source_columns = ["id", "identifier", "canonical_smiles", "standard_inchi_key"]
+    missing = [name for name in source_columns if name not in df]
+    if missing:
+        raise KeyError(f"Missing required columns: {missing}")
+    if mass_range is not None:
+        if not isinstance(mass_range, tuple) or len(mass_range) != 2:
+            raise TypeError("mass_range must be a (minimum, maximum) tuple or None.")
+        if any(isinstance(bound, bool) or not isinstance(bound, Real) for bound in mass_range):
+            raise TypeError("mass_range bounds must be real numbers, not booleans.")
+        if any(not np.isfinite(bound) for bound in mass_range):
+            raise ValueError("mass_range bounds must be finite.")
+        mass_range = tuple(float(bound) for bound in mass_range)
+        if not 0 <= mass_range[0] <= mass_range[1]:
+            raise ValueError("mass_range must satisfy 0 <= minimum <= maximum.")
+    for name, value in (("show_progress", show_progress), ("verbose", verbose)):
+        if not isinstance(value, bool):
+            raise TypeError(f"{name} must be a boolean.")
+    if rdBase.rdkitVersion != "2026.03.3":
+        raise RuntimeError(f"RDKit 2026.03.3 is required; found {rdBase.rdkitVersion}.")
+
+    labels = ["canonicalize_smiles", "canonicalize_inchikey14", "canonicalize_exact_mass",
+              "status", "tautomer_status", "num_tautomers"]
+    issue_columns = ["row_position", "row_index", *source_columns, "field", "issue_code",
+                     "severity", "action", "message", "stage", *labels]
+    kept, values, issues = [], {name: [] for name in labels}, []
+    raw_cache, parent_cache = {}, {}
+    removed, changes = Counter(), Counter()
+    enumerator = rdMolStandardize.TautomerEnumerator()
+    enumerator.SetReassignStereo(False)
+    parameters = rdMolStandardize.CleanupParameters()
+    parameters.preferOrganic = True
+    parameters.largestFragmentChooserUseAtomCount = True
+    parameters.largestFragmentChooserCountHeavyAtomsOnly = True
+    chooser = rdMolStandardize.LargestFragmentChooser(parameters)
+    uncharger = rdMolStandardize.Uncharger(canonicalOrder=True, force=False, protonationOnly=True)
+
+    # Both callers use fresh default parser parameters with removeHs=False.
+    # Keeping only the last parse bounds Mol storage independently of row count.
+    # Exact text equality also preserves atom order for incomplete enumeration.
+    parsed_smiles, parsed_molecule = None, None
+
+    def parse_smiles(smiles, parser_parameters):
+        nonlocal parsed_smiles, parsed_molecule
+        if smiles != parsed_smiles:
+            molecule = Chem.MolFromSmiles(smiles, parser_parameters)
+            parsed_smiles, parsed_molecule = smiles, molecule
+        return None if parsed_molecule is None else Chem.Mol(parsed_molecule)
+
+    def issue(position, code, field, message, *, action, result=None, stage=None, severity=None):
+        row = df.iloc[position]
+        issues.append({
+            "row_position": position, "row_index": df.index[position],
+            **{name: row[name] for name in source_columns},
+            "field": field, "issue_code": code, "severity": severity or ("error" if action == "drop_structure" else "warning"),
+            "action": action, "message": message, "stage": stage,
+            **{name: result.get(name) if result is not None else None for name in labels},
+        })
+        if action == "drop_structure":
+            removed[code] += 1
+
+    with rdBase.BlockLogs(), tqdm(
+        total=len(df), desc="Prepare COCONUT structures", unit="row",
+        disable=not show_progress, leave=False,
+    ) as progress:
+        for position, smiles in enumerate(df["canonical_smiles"]):
+            progress.update(1)
+            if isinstance(smiles, str):
+                if smiles not in raw_cache:
+                    raw_cache[smiles] = _prepare_coconut_parent(
+                        smiles, chooser, uncharger, smiles_parser=parse_smiles,
+                    )
+                parent = raw_cache[smiles]
+            else:
+                parent = _prepare_coconut_parent(smiles, chooser, uncharger, smiles_parser=parse_smiles)
+            if parent["code"]:
+                issue(position, parent["code"], "canonical_smiles", parent["error"],
+                      action="drop_structure", stage=parent["stage"])
+                continue
+            for code, message in parent["events"]:
+                changes[code] += 1
+                issue(position, code, "canonical_smiles", message, action="transform_structure", stage="parent_preparation", severity="info")
+            parent_smiles = parent["parent_smiles"]
+            if parent_smiles not in parent_cache:
+                parent_cache[parent_smiles] = _canonicalize_structure_for_spectrum(
+                    parent_smiles, enumerator, multi_fragment_policy="drop", smiles_parser=parse_smiles,
+                )
+            result = parent_cache[parent_smiles]
+            if result["exclusions"]:
+                for code in result["exclusions"]:
+                    issue(position, code, "canonical_smiles", result["error"],
+                          action="drop_structure", result=result, stage=result["stage"])
+                continue
+            if result["status"] not in {"ok", "needs_review"}:
+                issue(position, "canonicalization_failed", "canonical_smiles", result["error"],
+                      action="drop_structure", result=result, stage=result["stage"])
+                continue
+            mass = result["canonicalize_exact_mass"]
+            if mass_range is not None and not mass_range[0] <= mass <= mass_range[1]:
+                code = "molecular_mass_below_minimum" if mass < mass_range[0] else "molecular_mass_above_maximum"
+                issue(position, code, "canonicalize_exact_mass",
+                      f"Processed neutral exact mass {mass:.12g} Da is outside the inclusive range {mass_range} Da.",
+                      action="drop_structure", result=result, stage="mass_range_validation")
+                continue
+            if result["status"] == "needs_review":
+                issue(position, "tautomer_incomplete", "canonical_smiles", result["error"],
+                      action="keep_structure", result=result, stage="tautomer_enumeration")
+            kept.append(position)
+            for name in labels:
+                values[name].append(result[name])
+
+    structures = df.iloc[kept][source_columns].copy()
+    for name, column in values.items():
+        if name == "canonicalize_exact_mass":
+            structures[name] = np.asarray(column, dtype=np.float64)
+        elif name == "num_tautomers":
+            structures[name] = pd.array(column, dtype="Int64")
+        else:
+            structures[name] = _object_values(column)
+    # A positional column survives filtering even when source index labels repeat.
+    structures["_coconut_row_position"] = np.asarray(kept, dtype=np.int64)
+    fingerprinted, fingerprint_issues = build_all_libs_fingerprints(
+        structures, show_progress=show_progress, verbose=False,
+    )
+    for record in fingerprint_issues.to_dict("records"):
+        before_position = int(record["row_position"])
+        position = kept[before_position]
+        issue(position, record["issue_code"], record["field"], record["message"],
+              action="drop_structure", result=structures.iloc[before_position], stage=record["stage"])
+
+    # Column views avoid repeated iloc -> Series construction during grouping.
+    # Keep source dtypes in the DataFrame; normalize scalars only in provenance.
+    columns = {name: fingerprinted[name].array for name in fingerprinted.columns}
+    source_positions = columns["_coconut_row_position"]
+
+    def structure_labels(position):
+        return {name: columns[name][position] for name in labels}
+
+    groups, key_variants = {}, {}
+    for position, (key, packed, mass) in enumerate(zip(
+        columns["canonicalize_inchikey14"], columns["fingerprint"], columns["canonicalize_exact_mass"],
+    )):
+        groups.setdefault((key, packed, mass), []).append(position)
+        variants = key_variants.setdefault(key, {"masses": set(), "fingerprints": set(), "positions": []})
+        variants["masses"].add(mass)
+        variants["fingerprints"].add(packed)
+        variants["positions"].append(position)
+    mass_conflicts = fingerprint_variants = 0
+    for variants in key_variants.values():
+        mass_conflict = len(variants["masses"]) > 1
+        fingerprint_variant = len(variants["fingerprints"]) > 1
+        mass_conflicts += int(mass_conflict)
+        fingerprint_variants += int(fingerprint_variant)
+        if not (mass_conflict or fingerprint_variant):
+            continue
+        for index in variants["positions"]:
+            row = structure_labels(index)
+            position = int(source_positions[index])
+            if mass_conflict:
+                issue(position, "structure_mass_conflict", "canonicalize_exact_mass",
+                      f"This InChIKey14 has {len(variants['masses'])} distinct exact masses; every mass variant is retained.",
+                      action="keep_structure", result=row, stage="variant_grouping")
+            if fingerprint_variant:
+                issue(position, "structure_fingerprint_variants", "fingerprint",
+                      f"This InChIKey14 has {len(variants['fingerprints'])} distinct fingerprints; every label variant is retained.",
+                      action="keep_structure", result=row, stage="variant_grouping")
+
+    representatives, sources, statuses = [], [], []
+    merged_rows = 0
+    for members in groups.values():
+        representative = members[0] if len(members) == 1 else min(members, key=lambda i: (
+            columns["canonicalize_smiles"][i], columns["canonical_smiles"][i], int(source_positions[i]),
+        ))
+        representatives.append(representative)
+        source_records = []
+        needs_review = False
+        for index in members:
+            position = int(source_positions[index])
+            source = {name: columns[name][index] for name in source_columns}
+            source = {name: (value.item() if isinstance(value, np.generic) else None if value is pd.NA else value)
+                      for name, value in source.items()}
+            source_records.append({"row_position": position, **source})
+            needs_review |= columns["status"][index] == "needs_review"
+            if index != representative:
+                merged_rows += 1
+                destination = int(source_positions[representative])
+                issue(position, "duplicate_structure_merged", "canonicalize_inchikey14",
+                      f"Merged identical key/fingerprint/mass into the representative from original row_position={destination}; provenance is retained in source_records.",
+                      action="merge_structure", result=structure_labels(index), stage="variant_grouping", severity="info")
+        sources.append(source_records)
+        statuses.append("needs_review" if needs_review else "ok")
+    df_processed = fingerprinted.iloc[representatives].drop(columns="_coconut_row_position").copy()
+    df_processed["status"] = _object_values(statuses)
+    df_processed["source_records"] = _object_values(sources)
+    df_processed["source_count"] = np.asarray([len(items) for items in sources], dtype=np.int64)
+    fingerprint_summary = df_processed.attrs.pop("fingerprint_summary")
+    summary = {
+        "input_rows": len(df), "output_rows": len(df_processed),
+        "dropped_rows": len(df) - len(fingerprinted), "merged_rows": merged_rows,
+        "retained_source_rows": len(fingerprinted), "retained_needs_review": statuses.count("needs_review"),
+        "unique_smiles_strings_processed": len(raw_cache), "unique_parent_smiles_processed": len(parent_cache),
+        "unique_fingerprint_smiles_processed": fingerprint_summary["unique_smiles_strings_processed"],
+        "removed_by_reason": dict(removed), "transformations_by_reason": dict(changes),
+        "mass_conflict_keys": mass_conflicts, "fingerprint_variant_keys": fingerprint_variants,
+        "mass_range": list(mass_range) if mass_range is not None else None,
+        "deduplication_key": ["canonicalize_inchikey14", "fingerprint", "canonicalize_exact_mass"],
+        "rdkit_version": rdBase.rdkitVersion,
+    }
+    df_processed.attrs["coconut_processing_summary"] = summary
+    df_issues = pd.DataFrame(issues, columns=issue_columns)
+    if not df_issues.empty:
+        df_issues = df_issues.sort_values("row_position", kind="stable").reset_index(drop=True)
+    if verbose:
+        print(f"COCONUT: input={len(df):,}, retained={len(df_processed):,}, filtered={summary['dropped_rows']:,}, merged={merged_rows:,} rows.")
+        for code, count in removed.items():
+            print(f"  {code}: {count:,} removed rows.")
+        print(f"  retained_needs_review: {summary['retained_needs_review']:,} candidate variants.")
+        print(f"  mass_conflict_keys: {mass_conflicts:,}; fingerprint_variant_keys: {fingerprint_variants:,}.")
+        print("Filtered rows and merged duplicates are separate counts; all merged source records are retained.")
+    return df_processed, df_issues

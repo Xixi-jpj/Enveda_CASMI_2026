@@ -9,6 +9,7 @@ from .cleaning import (
     build_all_libs_fingerprints,
     split_all_libs_by_structure,
     extra_cleaning,
+    coconut_processing,
 )
 from .spectrum_preparation import prepare_spectrum_training
 from .spectrum_fourier import (

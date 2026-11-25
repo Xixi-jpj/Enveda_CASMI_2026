@@ -1,6 +1,7 @@
 """Clean spectra, canonicalize structures and build packed fingerprint labels."""
 
 from collections import Counter
+from collections.abc import Mapping
 from functools import lru_cache
 from numbers import Integral, Real
 import re
@@ -1963,3 +1964,252 @@ def coconut_processing(
         print(f"  mass_conflict_keys: {mass_conflicts:,}; fingerprint_variant_keys: {fingerprint_variants:,}.")
         print("Filtered rows and merged duplicates are separate counts; all merged source records are retained.")
     return df_processed, df_issues
+
+
+def merge_candidate_structures(
+    df_coconut: pd.DataFrame,
+    df_extra_cleaned: pd.DataFrame,
+    *,
+    show_progress: bool = True,
+    verbose: bool = True,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Merge processed COCONUT and official-library structure candidates.
+
+    Parameters
+    ----------
+    df_coconut : pandas.DataFrame
+        Already processed COCONUT candidates, normally from coconut_processing.
+        Requires canonicalize_smiles, canonicalize_inchikey14,
+        canonicalize_exact_mass and a packed fingerprint. If source_records
+        and source_count exist, both are required and the complete historical
+        source list is retained. Lists read back as one-dimensional NumPy
+        arrays are accepted. Without those columns, each row is one source;
+        optional id/identifier/canonical_smiles/standard_inchi_key are retained.
+    df_extra_cleaned : pandas.DataFrame
+        Official spectra after cleaning, canonicalization and fingerprinting.
+        Requires the same four label columns plus a nonempty ingest_lib.
+        Peak arrays and measurement conditions are not copied into candidates.
+    show_progress : bool, default True
+        Display progress over the two input tables.
+    verbose : bool, default True
+        Print retained/skipped input-row and output-candidate counts.
+
+    Returns
+    -------
+    df_candidates : pandas.DataFrame
+        Six columns: canonicalize_smiles, canonicalize_inchikey14,
+        canonicalize_exact_mass, fingerprint, coconut_sources, official_sources.
+        Merge only exactly equal (key, fingerprint bytes, exact mass) tuples;
+        no rounding or ppm tolerance is applied. Keep the lexicographically
+        smallest processed SMILES within each group. Groups follow first
+        appearance, processing COCONUT before official rows, with a new RangeIndex.
+
+        coconut_sources contains a new dictionary for every original source,
+        including repeats. input_row_position/index refer to df_coconut;
+        row_position refers to the original CSV when historical sources exist.
+        The four original source fields are retained as nullable text, including
+        id, to keep Parquet types consistent. Input index labels are display
+        strings; integer row positions provide unambiguous lookup.
+
+        official_sources contains one dictionary per ingest_lib, with aligned
+        row_positions and row_indices lists. Retrieve spectra with
+        df_extra_cleaned.iloc[row_positions]. No source of a given type is [].
+        Position references require the same input tables in the same order.
+        attrs['candidate_merge_summary'] records counts and unverified configs.
+    df_issues : pandas.DataFrame
+        Row-level invalid labels or provenance are skipped and reported with
+        input_table, row_position, row_index (text), field, issue_code,
+        severity, action and message. A damaged historical source list excludes
+        its entire input candidate. A row may have several issues but counts
+        as one skipped row. Invalid rows never contribute sources or labels.
+
+    Notes
+    -----
+    Validate DataFrame schemas and any supplied fingerprint_config before
+    processing. Supplied configurations must describe Morgan radius=2,
+    2048 bits, no chirality/count simulation, packed big-endian bytes and
+    RDKit 2026.03.3. Missing configuration is allowed and reported in attrs;
+    output fingerprint_config is set only when every nonempty input is verified.
+    Schema/configuration mistakes raise; row-level data problems enter issues.
+
+    SMILES are checked for nonempty text, keys for 14 uppercase letters, mass
+    for finite positive float64-compatible values, and fingerprints for bytes
+    of length 256. Chemistry, masses and fingerprints are not recomputed or
+    cross-validated. Existing needs_review candidates remain eligible. Input
+    tables and nested source records are not modified. No files are saved.
+    """
+    for name, value in (("show_progress", show_progress), ("verbose", verbose)):
+        if not isinstance(value, bool):
+            raise TypeError(f"{name} must be a boolean.")
+    label_columns = [
+        "canonicalize_smiles", "canonicalize_inchikey14", "canonicalize_exact_mass", "fingerprint",
+    ]
+    original_fields = ["id", "identifier", "canonical_smiles", "standard_inchi_key"]
+    expected_config = {
+        "fingerprint_type": "Morgan", "radius": 2, "fp_size": 2048,
+        "include_chirality": False, "count_simulation": False,
+        "bitorder": "big", "storage": "packed_bytes", "packed_size_bytes": 256,
+        "rdkit_version": "2026.03.3", "smiles_column": "canonicalize_smiles",
+    }
+    tables = (("df_coconut", df_coconut), ("df_extra_cleaned", df_extra_cleaned))
+    unverified = []
+    for name, frame in tables:
+        if not isinstance(frame, pd.DataFrame):
+            raise TypeError(f"{name} must be a pandas DataFrame.")
+        if not frame.columns.is_unique:
+            raise ValueError(f"{name} column names must be unique.")
+        required = label_columns + (["ingest_lib"] if name == "df_extra_cleaned" else [])
+        missing = [column for column in required if column not in frame]
+        if missing:
+            raise KeyError(f"{name} is missing required columns: {missing}.")
+        if name == "df_coconut" and (("source_records" in frame) != ("source_count" in frame)):
+            raise KeyError("df_coconut must supply both source_records and source_count, or neither.")
+        config = frame.attrs.get("fingerprint_config")
+        if config is not None:
+            if not isinstance(config, Mapping) or any(config.get(key) != value for key, value in expected_config.items()):
+                raise ValueError(f"{name} fingerprint_config is incompatible with the project's packed Morgan labels.")
+        elif len(frame):
+            unverified.append(name)
+
+    def source_text(value, *, identifier=False):
+        if value is None or value is pd.NA or value is pd.NaT:
+            return None
+        if isinstance(value, str):
+            return value
+        if identifier and isinstance(value, Integral) and not isinstance(value, (bool, np.bool_)):
+            return str(int(value))
+        if isinstance(value, Real) and not isinstance(value, (bool, np.bool_)):
+            if np.isnan(value):
+                return None
+            if identifier and np.isfinite(value):
+                return str(value.item() if isinstance(value, np.generic) else value)
+        raise ValueError("Source text must be a string or missing; id also accepts finite numeric identifiers.")
+
+    issue_columns = ["input_table", "row_position", "row_index", "field", "issue_code", "severity", "action", "message"]
+    issues, groups = [], {}
+    retained, skipped = Counter(), Counter()
+    coconut_source_count = 0
+    for table_name, frame in tables:
+        is_coconut = table_name == "df_coconut"
+        historical = is_coconut and "source_records" in frame
+        extras = (["source_records", "source_count"] if historical else
+                  [name for name in original_fields if name in frame]) if is_coconut else ["ingest_lib"]
+        read_columns = label_columns + extras
+        rows = zip(*(frame[name].array for name in read_columns))
+        with tqdm(total=len(frame), desc=f"Merge {table_name}", unit="row", disable=not show_progress, leave=False) as progress:
+            for position, values in enumerate(rows):
+                row = dict(zip(read_columns, values))
+                index_text = str(frame.index[position])
+                bad = False
+
+                def issue(field, code, message):
+                    nonlocal bad
+                    bad = True
+                    issues.append({
+                        "input_table": table_name, "row_position": position, "row_index": index_text,
+                        "field": field, "issue_code": code, "severity": "error", "action": "drop_row", "message": message,
+                    })
+
+                smiles, key = row["canonicalize_smiles"], row["canonicalize_inchikey14"]
+                mass, packed = row["canonicalize_exact_mass"], row["fingerprint"]
+                if not isinstance(smiles, str) or not smiles.strip():
+                    issue("canonicalize_smiles", "invalid_smiles", "Processed SMILES must be nonempty text.")
+                if not isinstance(key, str) or re.fullmatch(r"[A-Z]{14}", key) is None:
+                    issue("canonicalize_inchikey14", "invalid_structure_key", "Structure key must contain exactly 14 uppercase letters.")
+                try:
+                    if isinstance(mass, (bool, np.bool_)) or not isinstance(mass, Real):
+                        raise ValueError("Exact mass must be a real number, not a boolean or string.")
+                    converted_mass = float(mass)
+                    if not np.isfinite(converted_mass) or converted_mass <= 0 or converted_mass != mass:
+                        raise ValueError("Exact mass must be finite, positive and representable as float64 without changing its value.")
+                    mass = converted_mass
+                except (ValueError, TypeError, OverflowError) as exc:
+                    issue("canonicalize_exact_mass", "invalid_exact_mass", str(exc))
+                if not isinstance(packed, bytes) or len(packed) != 256:
+                    issue("fingerprint", "invalid_fingerprint", "Fingerprint must be immutable packed bytes of length 256.")
+
+                sources = []
+                if is_coconut:
+                    records = row["source_records"] if historical else [{
+                        "row_position": position, **{name: row.get(name) for name in original_fields},
+                    }]
+                    records_valid = isinstance(records, (list, np.ndarray)) and (not isinstance(records, np.ndarray) or records.ndim == 1)
+                    if not records_valid or len(records) == 0:
+                        issue("source_records", "invalid_source_records", "COCONUT sources must be a nonempty list or one-dimensional array of records.")
+                    if historical:
+                        count = row["source_count"]
+                        if isinstance(count, (bool, np.bool_)) or not isinstance(count, Integral) or count <= 0 or (records_valid and count != len(records)):
+                            issue("source_count", "invalid_source_count", "source_count must be a positive integer equal to the historical source-list length.")
+                    if records_valid:
+                        try:
+                            for record in records:
+                                if not isinstance(record, Mapping) or any(name not in record for name in ["row_position", *original_fields]):
+                                    raise ValueError("Each historical source needs row_position, id, identifier, canonical_smiles and standard_inchi_key.")
+                                original_position = record["row_position"]
+                                if isinstance(original_position, (bool, np.bool_)) or not isinstance(original_position, Integral) or original_position < 0:
+                                    raise ValueError("Historical row_position must be a nonnegative integer.")
+                                sources.append({
+                                    "input_row_position": position, "input_row_index": index_text,
+                                    "row_position": int(original_position),
+                                    **{name: source_text(record[name], identifier=name == "id") for name in original_fields},
+                                })
+                        except (ValueError, TypeError, OverflowError) as exc:
+                            issue("source_records", "invalid_source_records", str(exc))
+                else:
+                    library = row["ingest_lib"]
+                    if not isinstance(library, str) or not library.strip():
+                        issue("ingest_lib", "invalid_ingest_lib", "Official source library must be nonempty text.")
+
+                if bad:
+                    skipped[table_name] += 1
+                    progress.update(1)
+                    continue
+                retained[table_name] += 1
+                group_key = (key, packed, mass)
+                group = groups.get(group_key)
+                if group is None:
+                    group = groups[group_key] = {
+                        "canonicalize_smiles": smiles, "canonicalize_inchikey14": key,
+                        "canonicalize_exact_mass": mass, "fingerprint": packed,
+                        "coconut_sources": [], "official_sources": {},
+                    }
+                elif smiles < group["canonicalize_smiles"]:
+                    group["canonicalize_smiles"] = smiles
+                if is_coconut:
+                    group["coconut_sources"].extend(sources)
+                    coconut_source_count += len(sources)
+                else:
+                    library_sources = group["official_sources"].get(library)
+                    if library_sources is None:
+                        library_sources = group["official_sources"][library] = {
+                            "ingest_lib": library, "row_positions": [], "row_indices": [],
+                        }
+                    library_sources["row_positions"].append(position)
+                    library_sources["row_indices"].append(index_text)
+                progress.update(1)
+
+    output_columns = label_columns + ["coconut_sources", "official_sources"]
+    for group in groups.values():
+        group["official_sources"] = list(group["official_sources"].values())
+    df_candidates = pd.DataFrame(groups.values(), columns=output_columns)
+    df_candidates["canonicalize_exact_mass"] = df_candidates["canonicalize_exact_mass"].astype(np.float64)
+    summary = {
+        "input_coconut_rows": len(df_coconut), "input_official_rows": len(df_extra_cleaned),
+        "retained_coconut_rows": retained["df_coconut"], "retained_official_rows": retained["df_extra_cleaned"],
+        "skipped_coconut_rows": skipped["df_coconut"], "skipped_official_rows": skipped["df_extra_cleaned"],
+        "output_candidates": len(df_candidates), "output_structure_keys": df_candidates["canonicalize_inchikey14"].nunique(),
+        "merged_input_rows": sum(retained.values()) - len(df_candidates),
+        "coconut_source_records": coconut_source_count, "official_source_spectra": retained["df_extra_cleaned"],
+        "shared_candidates": sum(bool(group["coconut_sources"]) and bool(group["official_sources"]) for group in groups.values()),
+        "unverified_fingerprint_config_inputs": unverified,
+        "deduplication_key": ["canonicalize_inchikey14", "fingerprint", "canonicalize_exact_mass"],
+    }
+    df_candidates.attrs["candidate_merge_summary"] = summary
+    if any(len(frame) for _, frame in tables) and not unverified:
+        df_candidates.attrs["fingerprint_config"] = expected_config.copy()
+    if verbose:
+        print(f"Candidates: input={len(df_coconut) + len(df_extra_cleaned):,}, retained={sum(retained.values()):,}, skipped={sum(skipped.values()):,}, merged={summary['merged_input_rows']:,}, output={len(df_candidates):,} rows.")
+        print(f"Sources: COCONUT={coconut_source_count:,} original records; official={retained['df_extra_cleaned']:,} spectra; shared={summary['shared_candidates']:,} candidates.")
+        if unverified:
+            print(f"Fingerprint configuration metadata missing: {', '.join(unverified)}; supplied bytes were not chemically revalidated.")
+    return df_candidates, pd.DataFrame(issues, columns=issue_columns)

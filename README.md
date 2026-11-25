@@ -14,7 +14,8 @@
 | `Scripts/tools/spectrum_training.py` | BCE + 排序损失训练、按结构验证、按非平凡查询 MRR@25 选最佳权重、早停和自动保存。 |
 | `Scripts/tools/spectrum_checkpoints.py` | 创建独立实验目录，原子写入模型状态、配置和表格。 |
 | `Scripts/tools/spectrum_candidates.py`、`spectrum_ranking.py`、`spectrum_mass.py` | 质量候选检索、排序损失与名次计算、adduct/质量工具。 |
-| `Scripts/tools/plotting.py`、`spectral_matcher.py` | 独立的绘图和基础匹配工具。 |
+| `Scripts/tools/plotting.py` | 谱图绘图工具。旧 `spectral_matcher.py` 已在本地归档。 |
+| `Scripts/tools/spectrum_similarity.py` | 独立的谱库检索：按已有分子质量筛选，以加权谱熵和平方根 cosine 比较谱图。 |
 
 新表每行仍是一张谱图，主要列如下：
 
@@ -169,6 +170,161 @@ if not df_processed.empty:
         bitorder='big',
     )
     print(bits.shape)  # (2048,)
+```
+
+## 合并 COCONUT 与官方候选结构
+
+`merge_candidate_structures` 接收**处理后的** COCONUT 表和官方 `df_extra_cleaned`，直接使用已有标签，不重新运行 RDKit。原始 COCONUT CSV 尚不具备所需的派生列，应先运行 `coconut_processing`。
+
+```python
+df_candidates, df_merge_issues = tools.merge_candidate_structures(
+    df_coconut=df_coconut,  # coconut_processing 返回的已处理表
+    df_extra_cleaned=df_extra_cleaned,
+    show_progress=True,
+    verbose=True,
+)
+
+print(df_candidates.attrs['candidate_merge_summary'])
+print(df_merge_issues['issue_code'].value_counts())
+```
+
+输出只保留六列：`canonicalize_smiles`、`canonicalize_inchikey14`、`canonicalize_exact_mass`、`fingerprint`、`coconut_sources`、`official_sources`。只有结构键、256 字节指纹和精确质量**三项完全相同**才合并，质量不四舍五入、不使用 ppm 容差。SMILES 不参与合并键，同一组选择字典序最小的处理后 SMILES。不同指纹或不同质量的同键变体全部保留。先读取 COCONUT，再读取官方表，输出组按首次出现排序并使用新的 RangeIndex。
+
+- `coconut_sources`：展开并保留原 COCONUT `source_records`。每项有本次表的 `input_row_position` / `input_row_index`、原始 CSV 的 `row_position`，以及原始 `id`、`identifier`、`canonical_smiles`、`standard_inchi_key`。ID 和索引统一为文本，缺失原始字段为 `None`。如果输入没有历史来源两列，则每个输入行作为一条来源；只缺 `source_records` / `source_count` 之一会报错。
+- `official_sources`：每个来源库一项，包含 `ingest_lib`、`row_positions`、`row_indices`。同库的所有关联谱图位置保存在列表里，避免为每张谱重复创建完整来源字典。索引文字用于查看，整数位置用于准确回查。
+
+没有某类来源时，对应单元格为 `[]`。COCONUT 原始 CSV 的位置与本次输入表位置不是同一层；不要混用。回查官方谱图示例：
+
+```python
+row = df_candidates.iloc[0]
+if len(row['official_sources']):
+    source = row['official_sources'][0]
+    spectra = df_extra_cleaned.iloc[source['row_positions']]
+if len(row['coconut_sources']):
+    source = row['coconut_sources'][0]
+    original_candidate = df_coconut.iloc[source['input_row_position']]
+```
+
+位置引用要求输入表内容和行顺序不变；重排或换表后需要重新生成合并结果。来源中的重复记录仍保留；输入表与内部来源列表不会被修改。
+
+调用层面检查 DataFrame 类型、重复列名、必需列和已有 `fingerprint_config` 是否兼容，不符合会明确报错。行级检查非空 SMILES、14 位大写结构键、有限正质量、256 字节 `bytes`、官方库名、COCONUT 来源列表及计数；异常行跳过并返回 `df_merge_issues`，损坏历史来源的整条输入候选跳过。问题表包含输入表名、行位置、索引文字、字段、问题码、动作和原因；同一行可以有多个问题，统计按输入行计数。
+
+这些是格式与追溯检查，不重新校验 SMILES、键、质量和指纹之间的化学一致性。已有 `needs_review` 记录仍可参与。缺少指纹配置的非空输入允许使用，但会记录在 `unverified_fingerprint_config_inputs`；只有全部非空输入配置均通过检查才向输出写入 `fingerprint_config`。函数不自动保存文件，不包含训练操作。
+
+## 独立模块：检索相似谱图
+
+`spectrum_similarity.py` 接收已经清洗的谱库 DataFrame 和一行目标谱图 Series，返回 `df_matches, df_issues`。不调用模型、不计算质量或指纹、不导入其他 tools 模块，不写文件。直接依赖 NumPy、pandas、SciPy 和 tqdm，不需要 RDKit 或 matchms。
+
+下面直接导入独立文件，不执行 `tools/__init__.py`。`df_extra_cleaned` 是你已读入的官方谱库：
+
+```python
+import sys
+from pathlib import Path
+
+tools_dir = Path(r'C:\Users\Administrator\Documents\kaggle\Enveda_CASMI_2026\Scripts\tools')
+if str(tools_dir) not in sys.path:
+    sys.path.insert(0, str(tools_dir))
+from spectrum_similarity import search_spectral_library
+
+# 例子：从库中取一张谱作为查询，并显式排除它自身的行位置。
+query_position = 0
+target = df_extra_cleaned.iloc[query_position]
+df_matches, df_issues = search_spectral_library(
+    df_extra_cleaned,
+    target,
+    exclude_row_positions=[query_position],
+    mass_tolerance_ppm=10.0,
+    fragment_tolerance_da=0.02,
+)
+display(df_matches.head(20))
+display(df_issues)
+print(df_matches.attrs['search_summary'])
+
+# row_position 是原始 df 的 iloc 位置；索引可能重复，不用 row_index 回填。
+if not df_matches.empty:
+    best_reference = df_extra_cleaned.iloc[int(df_matches.iloc[0]['row_position'])]
+```
+
+如果目标来自另一个表，通常不传 `exclude_row_positions`。函数不凭 `Series.name` 推测来源，也不自动删除其他完全相同的复制谱图。做检索评估时应自行排除自匹配及复制谱图，避免虚高结果。质量默认从双方的 `canonicalize_exact_mass` 读取；若目标使用不同列名，传 `query_mass_col='你的质量列名'`。可以用 `library_mass_col` 更改谱库的质量列名。传入的必须是已计算的中性分子质量，不能直接把 precursor_mz 当作中性质量。
+
+| 参数 | 默认 | 含义 |
+| --- | --- | --- |
+| `mass_tolerance_ppm` | `10.0` | 质量预筛选：`abs(库质量−目标质量)/目标质量 × 1e6`，包含边界。 |
+| `fragment_tolerance_da` | `0.02` | 两个碎片峰 m/z 的绝对匹配容差，单位 Da；独立于质量筛选的 ppm。 |
+| `score_method` | `'entropy'` | 用加权谱熵排序；`'cosine'` 改为平方根强度 cosine。两种分数始终同时返回。 |
+| `match_adduct` | `True` | 要求相同的已统一 adduct 写法；False 允许同极性、不同 adduct，仍是直接碎片匹配。 |
+| `precursor_exclusion_da` | `1.6` | 只保留 `m/z < precursor_mz - 1.6`；None 关闭。这也会去除非常靠近前体的真实碎片。 |
+| `relative_intensity_floor` | `0.001` | 移除低于剩余最高峰 0.1% 的峰；0 关闭额外的弱峰过滤。 |
+| `max_peaks` | `127` | 保留最强的 127 个峰；None 不再限峰。强度并列优先保留较低 m/z。 |
+| `min_matched_peaks` | `3` | 只产生 `passes_min_matches` 标记，不删行、不改分数。 |
+| `show_progress`、`verbose` | `True` | 分别控制候选打分进度和最终计数输出。 |
+
+始终要求相同离子模式，接受 positive/negative、pos/neg、+/- 的常用写法。adduct 只去空白和统一负号字符，不重新进行化学标准化；应输入清洗后统一的写法。碰撞能只读取 `collision_energy_ev`，输出两组 eV 数值之间的最小绝对差；不硬性过滤、不加分，不读取或混用原始 NCE。缺失能量保留为缺失。
+
+峰处理在私有副本上完成：验证一维、等长、有限值、正 m/z 和非负强度，去零强度峰，把完全相同 m/z 的强度相加，去前体区域和弱峰，限峰，再按总强度归一化。其他靠近的峰保持独立，不分箱。不能用于比较的库谱跳过并登记，目标关键数据不合法直接报错；质量不命中或条件不相同属于正常筛选，只统计数量。库质量列全表检查；峰数组与碰撞能仅检查进入比较的谱图。正常前处理计数可查看 `search_summary['query_processing']`。
+
+默认分数采用 [Li 等的加权 spectral entropy 公式](https://www.nature.com/articles/s41592-021-01331-z)：先计算 `p=I/sum(I)`，谱熵 `H=-sum(p*ln(p))`；H<3 时用幂指数 `0.25+0.25*H` 重加权并再次总和归一化，H>=3 不变。匹配峰对贡献为 `0.5*((p+q)*log2(p+q)-p*log2(p)-q*log2(q))`。未匹配峰依然留在归一化分母中。辅助 cosine 使用原始 L1 强度的平方根，不把开方结果再送进 entropy。两者范围 0–1，越大越相似，分数不是“结构正确的概率”。
+
+两种方法分别以各自的贡献矩阵求最优一对一匹配，任何峰最多使用一次，避免贪心匹配或多对一重复计分。这里采用 entropy 公式配合最优匹配，与 [MS Entropy 官方的 centroid 后合并匹配](https://msentropy.readthedocs.io/en/latest/classical_entropy_similarity.html) 不完全相同，不保证与该包数值逐位一致。[matchms 的 CosineHungarian 文档](https://matchms.readthedocs.io/en/latest/api/matchms.similarity.CosineHungarian.html) 解释了全局一对一匹配。0.02 Da 和上述预处理是起点，尚未在本项目上验证为最优；不要未经验证混合不同分数或设通用“可信阈值”。
+
+`df_matches` 每行对应一张库谱，不按结构合并，不截断候选数。同分按原行位置排序，只为了稳定显示。它包括两种分数、当前主分数、匹配峰数、双方匹配强度占比、峰数、带符号质量误差、结构键/SMILES/来源和碰撞能差异。诊断中的匹配峰数和强度占比对应 `score_method` 的匹配方案。`passes_min_matches=False` 表示匹配峰不足，仍返回这条结果；可用 `df_matches.loc[df_matches['passes_min_matches']]` 自行选取。单峰谱也可能获得 1 分，不能只看相似度而忽略证据数量。
+
+`df_issues` 包含 `row_position, row_index, field, issue_code, message`。无效质量、条件和谱图分别标为 `invalid_mass/invalid_condition/invalid_spectrum`；非法碰撞能标为 `invalid_energy`，仍正常打分，能量距离缺失。目标能量问题使用 `row_position=-1`。空命中返回同样列结构的空表。
+
+## 独立模块：生成候选排序提交
+
+`Scripts/tools/spectrum_submission.py` 自包含模型、编码、checkpoint 加载、中性质量换算和候选排序实现，不导入其他 tools 模块。运行只依赖 Python 标准库和项目已有的 NumPy、Pandas、PyTorch、tqdm、Parquet 引擎，**无需安装 RDKit**。七种元素的单同位素原子质量固定为训练使用的 RDKit 2026.03.3 的精确浮点值，质量运算顺序及电子修正保持一致。候选配置里的 `rdkit_version` 仍用于核对指纹生成来源，只是元数据，不是推理环境的安装要求。使用下面的直接导入方式也不会先执行 `tools/__init__.py`：
+
+```python
+from pathlib import Path
+import sys
+
+project = Path(r'C:\Users\Administrator\Documents\kaggle\Enveda_CASMI_2026')
+sys.path.insert(0, str(project / 'Scripts' / 'tools'))
+from spectrum_submission import predict_submission
+
+checkpoint = (
+    project / 'Checkpoints' / 'transformer_run03'
+    / 'run_20261123T001549_094360Z_e6956eed0b42421ea1af4a12c1fe610e'
+    / 'best.pt'
+)
+
+dfresult = predict_submission(
+    df_candidate=df_candidate,
+    test_path=project / 'Data' / 'test.parquet',
+    checkpoint_path=checkpoint,
+    mass_tolerance_ppm=10.0,
+    batch_size=32,
+    device=None,                 # 自动选择 CUDA；不可用时使用 CPU
+    mass_aggregation='median',   # 或 'union'：任意单谱质量窗口命中即可
+    on_insufficient='error',     # 或 'allow'：允许不足 25 个，零候选为 ''
+    filter_peaks=False,
+    show_progress=True,
+    verbose=True,
+)
+```
+
+默认严格要求每个分子有 25 个质量匹配的不同结构键；不足时明确报错，不自动扩大窗口或用重复结构补齐。选择 `on_insufficient='allow'` 才会返回实际候选数，并登记到 `dfresult.attrs['issues']`。这是一种明确的短名单策略，实际提交格式要求应由使用者确认。
+
+模型必须使用本项目保存的完整 checkpoint v1，内含 feature_config v4 和 model_state_dict；仅权重字典无法确定训练词表与编码参数。加载使用 `weights_only=True`，核对配置签名并严格加载模型权重。训练的逐峰、元数据、Fourier 和模型输入顺序保持一致，模型以 eval/inference_mode 执行。
+
+`filter_peaks=False` 直接复用已有逐峰编码，选择最强的 config.max_peaks 个峰、按最大强度归一化后开平方。`True` 则先执行原始强度的 0.1% 阈值、前体+2 Da 上限、最强 max_peaks 截断并重新归一化，再编码；峰数元数据在这些清洗步骤之后计算。为了覆盖测试分子，非空但少于 5 峰的谱仍参与推理。空谱、非法数组或不能编码的谱明确报错，避免默默少算某些谱的平均值。
+
+按 molecule_id 汇总全部谱图的原始 2048 位 logits，先求算术平均，不做 sigmoid、不除以训练温度。质量独立使用原始 float64 precursor_mz 和 adduct 换算，包含电子质量修正；支持 `[M+H]+`、`[M+NH4]+`、`[M-H2O+H]+`、`[M-2H2O+H]+`、`[M+Na]+`、`[M+K]+`、`[M-H]-`、`[M-H2O-H]-`、`[M+CH2O2-H]-`、`[M+Cl]-`。
+
+默认取同分子各谱中性质量的中位数，按 `abs(candidate_mass-query_mass)/query_mass * 1e6 <= mass_tolerance_ppm` 检索。质量命中的全部候选变体都用 float64 的 `fingerprint · mean_logits` 打分；同 InChIKey14 仅保留得分最高的匹配变体，并输出它已有的 canonicalize_smiles。同键变体并列按 SMILES、质量、原候选行位置选择；不同键同分按键字典序排列。质量不匹配的变体不会提供输出 SMILES。指纹按命中部分分块解包，不展开整个候选库的浮点矩阵。
+
+返回严格两列 `molecule_id, smiles`，按测试文件中分子首次出现顺序排列。每行用 `;` 拼接最多 25 个不同结构键对应的 SMILES，分数由高到低。该结果是用于 MRR@25 评估的排序答案，不是已计算的 MRR 分数。函数不自动保存文件。
+
+```python
+import pandas as pd
+
+print(dfresult.attrs['inference_summary'])
+df_diagnostics = pd.DataFrame(dfresult.attrs['molecule_diagnostics'])
+df_prediction_issues = pd.DataFrame(dfresult.attrs['issues'])
+
+# 用户决定保存时再运行：列顺序与 sample_submission.csv 一致。
+dfresult.to_csv(project / 'submission.csv', index=False)
 ```
 
 ## 已有训练表时的准备与训练

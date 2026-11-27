@@ -5,6 +5,7 @@ modules. They reproduce the feature-version-4 training contract and current
 384-wide Transformer checkpoint names. Tests compare them with training code.
 """
 
+from collections import OrderedDict
 from collections.abc import Mapping
 from copy import deepcopy
 import hashlib
@@ -807,6 +808,127 @@ def _neutral_mass(precursor_mz, adduct):
     return mass
 
 
+# Kept standalone; parity tests compare this kernel with spectrum_similarity.
+_SIMILARITY_MODE_ALIASES = {
+    "positive": "positive", "pos": "positive", "+": "positive",
+    "negative": "negative", "neg": "negative", "-": "negative",
+}
+
+def _similarity_positive_number(value, name, *, allow_zero=False):
+    """Check real scalar inputs without silently accepting boolean flags."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+        raise ValueError(f"{name} must be a finite real number.")
+    value = float(value)
+    if not np.isfinite(value) or value < 0 or (value == 0 and not allow_zero):
+        raise ValueError(f"{name} must be finite and {'nonnegative' if allow_zero else 'positive'}.")
+    return value
+
+def _similarity_condition(row):
+    """Read cleaned adduct text and normalize common polarity spellings."""
+    mode = row["ionization_mode"]
+    mode = _SIMILARITY_MODE_ALIASES.get(mode.strip().lower()) if isinstance(mode, str) else None
+    if mode is None:
+        raise ValueError("ionization_mode must identify positive or negative mode.")
+    adduct = row["adduct"]
+    if not isinstance(adduct, str):
+        raise ValueError("adduct must be a nonempty cleaned string.")
+    adduct = re.sub(r"\s+", "", adduct.replace("\u2212", "-"))
+    if re.fullmatch(r"\[[^\[\]]+\]\d*[+-]", adduct) is None:
+        raise ValueError("adduct must use bracketed notation, such as [M+H]+.")
+    if (adduct.endswith("+") and mode != "positive") or (
+        adduct.endswith("-") and mode != "negative"
+    ):
+        raise ValueError("adduct charge sign conflicts with ionization_mode.")
+    return adduct, mode
+
+def _prepare_similarity_spectrum(row, *, precursor_exclusion_da, relative_intensity_floor, max_peaks):
+    """Validate and prepare a private peak copy for similarity calculations."""
+    try:
+        mz = np.asarray(row["ms2_mzs"], dtype=np.float64).copy()
+        intensity = np.asarray(row["ms2_normalized_intensities"], dtype=np.float64).copy()
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Peak arrays must contain numeric values.") from exc
+    if mz.ndim != 1 or intensity.ndim != 1 or len(mz) != len(intensity) or not len(mz):
+        raise ValueError("Peak arrays must be nonempty, one-dimensional and equally long.")
+    if not np.isfinite(mz).all() or not np.isfinite(intensity).all():
+        raise ValueError("Peak arrays contain NaN or infinite values.")
+    if np.any(mz <= 0) or np.any(intensity < 0) or not np.any(intensity > 0):
+        raise ValueError("Peak m/z must be positive; intensities must be nonnegative with a positive peak.")
+
+    counts = {"input_peaks": len(mz)}
+    keep = intensity > 0
+    counts["zero_intensity_removed"] = int((~keep).sum())
+    mz, intensity = mz[keep], intensity[keep]
+    # Scale first so even very large finite intensity values cannot overflow sums.
+    intensity = intensity / intensity.max()
+    order = np.argsort(mz, kind="stable")
+    mz, intensity = mz[order], intensity[order]
+    unique_mz, starts = np.unique(mz, return_index=True)
+    counts["duplicate_peaks_merged"] = len(mz) - len(unique_mz)
+    intensity = np.add.reduceat(intensity, starts)
+    mz = unique_mz
+
+    counts["precursor_region_removed"] = 0
+    if precursor_exclusion_da is not None:
+        precursor = _similarity_positive_number(row["precursor_mz"], "precursor_mz")
+        keep = mz < precursor - precursor_exclusion_da
+        counts["precursor_region_removed"] = int((~keep).sum())
+        mz, intensity = mz[keep], intensity[keep]
+    if not len(mz):
+        raise ValueError("No positive peaks remain after precursor-region removal.")
+    if not np.any(intensity > 0):
+        raise ValueError("All remaining intensities underflowed during scaling; no usable peaks remain.")
+
+    keep = intensity >= relative_intensity_floor * intensity.max()
+    counts["weak_peaks_removed"] = int((~keep).sum())
+    mz, intensity = mz[keep], intensity[keep]
+    counts["excess_peaks_removed"] = 0
+    if max_peaks is not None and len(mz) > max_peaks:
+        # Tied intensities retain lower m/z first; then restore ascending m/z.
+        selected = np.sort(np.argsort(-intensity, kind="stable")[:max_peaks])
+        counts["excess_peaks_removed"] = len(mz) - max_peaks
+        mz, intensity = mz[selected], intensity[selected]
+    p = intensity / intensity.sum()
+    # Extremely small positive floats may underflow during normalization.
+    positive = p > 0
+    counts["underflow_peaks_removed"] = int((~positive).sum())
+    mz, p = mz[positive], p[positive]
+    p = p / p.sum()
+    entropy = -float(np.dot(p, np.log(p)))
+    power = 0.25 + 0.25 * entropy if entropy < 3.0 else 1.0
+    weighted = p ** power
+    weighted /= weighted.sum()
+    counts["output_peaks"] = len(mz)
+    return {"mz": mz, "p": p, "weighted": weighted, "counts": counts}
+
+def _similarity_assignment(weights, allowed):
+    """Maximize the total allowed contribution without reusing either peak."""
+    from scipy.optimize import linear_sum_assignment
+
+    rows, columns = linear_sum_assignment(np.where(allowed, weights, 0.0), maximize=True)
+    keep = allowed[rows, columns] & (weights[rows, columns] > 0)
+    rows, columns = rows[keep], columns[keep]
+    score = float(np.clip(weights[rows, columns].sum(), 0.0, 1.0))
+    return score, rows, columns
+
+def _compare_similarity_spectra(query, reference, tolerance):
+    """Score both methods with unmatched peaks retained in their denominators."""
+    # One floating-point ULP admits a boundary expressed as mz + tolerance.
+    if tolerance == 0:
+        allowed = query["mz"][:, None] == reference["mz"][None, :]
+    else:
+        allowed = (
+            reference["mz"][None, :] >= np.nextafter(query["mz"][:, None] - tolerance, -np.inf)
+        ) & (
+            reference["mz"][None, :] <= np.nextafter(query["mz"][:, None] + tolerance, np.inf)
+        )
+    p, q = query["weighted"][:, None], reference["weighted"][None, :]
+    total = p + q
+    contributions = 0.5 * (total * np.log2(total) - p * np.log2(p) - q * np.log2(q))
+    entropy = _similarity_assignment(contributions, allowed)
+    cosine = _similarity_assignment(np.sqrt(query["p"][:, None] * reference["p"][None, :]), allowed)
+    return {"entropy": entropy, "cosine": cosine}
+
 class _CandidateIndex:
     """Search mass-sorted candidates and unpack only matching fingerprints."""
 
@@ -864,11 +986,12 @@ class _CandidateIndex:
             matches.append(self.order[left:right])
         return matches[0] if len(matches) == 1 else np.unique(np.concatenate(matches))
 
-    def _rank_positions(self, logits, positions):
+    def _score_positions(self, logits, positions):
+        """Return all matched variants before any structure-key reduction."""
         logits = np.asarray(logits, dtype=np.float64)
         if logits.shape != (2048,) or not np.isfinite(logits).all():
             raise ValueError("Mean logits must be a finite vector with shape (2048,).")
-        best = {}
+        results = []
         # Bound the temporary dense float64 matrix to at most 16 MiB.
         for start in range(0, len(positions), 1024):
             selected = positions[start:start + 1024]
@@ -881,18 +1004,254 @@ class _CandidateIndex:
                 position = int(position)
                 key, smiles, mass = self.keys[position], self.smiles[position], float(self.masses[position])
                 result = {"key": key, "smiles": smiles, "score": float(score), "mass": mass, "position": position}
-                previous = best.get(key)
-                if previous is None or score > previous["score"] or (
-                    score == previous["score"] and (smiles, mass, position) < (previous["smiles"], previous["mass"], previous["position"])
-                ):
-                    best[key] = result
-        return sorted(best.values(), key=lambda result: (-result["score"], result["key"], result["smiles"]))
+                results.append(result)
+        return results
+
+    def _rank_positions(self, logits, positions):
+        return _reduce_candidate_keys(self._score_positions(logits, positions))
 
     def rank(self, mean_logits, query_mass, ppm, top_k=25):
         """Rank every mass match, deduplicate keys by maximum score, then cut."""
         if isinstance(top_k, (bool, np.bool_)) or not isinstance(top_k, Integral) or not 1 <= top_k <= 25:
             raise ValueError("top_k must be an integer in [1, 25].")
         return self._rank_positions(mean_logits, self._mass_positions(query_mass, ppm))[:int(top_k)]
+
+
+def _reduce_candidate_keys(variants):
+    """Choose the best fully scored variant for each key, then order keys."""
+    best = {}
+    for item in variants:
+        previous = best.get(item["key"])
+        if previous is None or item["score"] > previous["score"] or (
+            item["score"] == previous["score"]
+            and (item["smiles"], item["mass"], item["position"])
+            < (previous["smiles"], previous["mass"], previous["position"])
+        ):
+            best[item["key"]] = item
+    return sorted(best.values(), key=lambda item: (-item["score"], item["key"], item["smiles"]))
+
+
+def _validate_fusion_config(value):
+    """Resolve explicit manual weights; there are no fitted fusion parameters."""
+    if not isinstance(value, Mapping):
+        raise TypeError("fusion_config must be a mapping of manual fusion settings.")
+    defaults = {
+        "transformer_weight": 1.0, "score_method": "entropy",
+        "fragment_tolerance_da": 0.02, "precursor_exclusion_da": 1.6,
+        "relative_intensity_floor": 0.001, "max_peaks": 127,
+        "min_matched_peaks": 3, "min_similarity": 0.0,
+        "min_query_coverage": 0.0, "min_reference_coverage": 0.0,
+    }
+    unknown = set(value) - set(defaults) - {"similarity_weight"}
+    if unknown:
+        raise ValueError(f"Unknown fusion settings: {sorted(unknown)}.")
+    if "similarity_weight" not in value:
+        raise ValueError("Set similarity_weight explicitly; no calibrated default is available.")
+    config = {**defaults, **value}
+    for name in ("transformer_weight", "similarity_weight", "fragment_tolerance_da",
+                 "relative_intensity_floor", "min_similarity", "min_query_coverage", "min_reference_coverage"):
+        config[name] = _similarity_positive_number(config[name], name, allow_zero=name != "transformer_weight")
+    for name in ("min_similarity", "min_query_coverage", "min_reference_coverage"):
+        if config[name] > 1:
+            raise ValueError(f"{name} must be in [0, 1].")
+    if config["relative_intensity_floor"] >= 1:
+        raise ValueError("relative_intensity_floor must be in [0, 1).")
+    if config["precursor_exclusion_da"] is not None:
+        config["precursor_exclusion_da"] = _similarity_positive_number(
+            config["precursor_exclusion_da"], "precursor_exclusion_da", allow_zero=True,
+        )
+    for name in ("max_peaks", "min_matched_peaks"):
+        val = config[name]
+        if val is None and name == "max_peaks":
+            continue
+        if isinstance(val, (bool, np.bool_)) or not isinstance(val, Integral) or val < 1:
+            raise ValueError(f"{name} must be a positive integer" + (" or None." if name == "max_peaks" else "."))
+        config[name] = int(val)
+    if config["score_method"] not in ("entropy", "cosine"):
+        raise ValueError("score_method must be 'entropy' or 'cosine'.")
+    return config
+
+
+def _fusion_issue(issues, code, message, *, reference_position=None, query_position=None, molecule_id=None):
+    """Record optional spectral-evidence failures without dropping model logits."""
+    issues.append({
+        "issue_code": code, "message": str(message), "severity": "warning",
+        "action": "skip_reference" if reference_position is not None else "use_transformer_only_for_spectrum",
+        "reference_row_position": reference_position, "row_position": query_position,
+        "molecule_id": molecule_id,
+    })
+
+
+class _ReferenceIndex:
+    """Index labels once and prepare only mass-matched reference peak arrays."""
+
+    def __init__(self, frame, config, issues):
+        if not isinstance(frame, pd.DataFrame):
+            raise TypeError("df_reference must be a pandas DataFrame.")
+        if not frame.columns.is_unique:
+            raise ValueError("Reference column names must be unique.")
+        required = {"canonicalize_inchikey14", "canonicalize_exact_mass", "fingerprint",
+                    "adduct", "ionization_mode", "ms2_mzs", "ms2_normalized_intensities"}
+        if config["precursor_exclusion_da"] is not None:
+            required.add("precursor_mz")
+        if required.difference(frame.columns):
+            raise KeyError(f"Missing reference columns: {sorted(required.difference(frame.columns))}.")
+        expected = {"radius": 2, "fp_size": 2048, "include_chirality": False, "count_simulation": False,
+                    "bitorder": "big", "storage": "packed_bytes", "packed_size_bytes": 256,
+                    "fingerprint_type": "Morgan", "rdkit_version": "2026.03.3"}
+        metadata = frame.attrs.get("fingerprint_config")
+        if metadata is not None and (not isinstance(metadata, Mapping) or any(metadata.get(k) != v for k, v in expected.items())):
+            raise ValueError("Reference fingerprint_config is incompatible with candidates/model.")
+        self.config_verified = metadata is not None
+        self.frame, self.config, self.issues = frame, config, issues
+        self.keys = frame["canonicalize_inchikey14"].to_numpy(dtype=object, copy=False)
+        self.packed = frame["fingerprint"].to_numpy(dtype=object, copy=False)
+
+        def valid_mass(value):
+            if not isinstance(value, Real) or isinstance(value, (bool, np.bool_)):
+                return False
+            try:
+                number = float(value)
+                return math.isfinite(number) and number > 0
+            except (TypeError, ValueError, OverflowError):
+                return False
+
+        checks = {
+            "canonicalize_inchikey14": lambda x: isinstance(x, str) and re.fullmatch(r"[A-Z]{14}", x) is not None,
+            "fingerprint": lambda x: isinstance(x, bytes) and len(x) == 256,
+            "canonicalize_exact_mass": valid_mass,
+        }
+        valid = np.ones(len(frame), dtype=bool)
+        for name, check in checks.items():
+            bad = ~frame[name].map(check).to_numpy(dtype=bool)
+            valid &= ~bad
+            for position in np.flatnonzero(bad):
+                _fusion_issue(issues, "invalid_reference_label", f"Invalid reference {name}.", reference_position=int(position))
+        self.masses = np.full(len(frame), np.nan, dtype=np.float64)
+        self.masses[valid] = frame.loc[valid, "canonicalize_exact_mass"].to_numpy(dtype=np.float64)
+        positions = np.flatnonzero(valid)
+        self.order = positions[np.argsort(self.masses[positions], kind="stable")]
+        self.sorted_masses = self.masses[self.order]
+        self.cache = OrderedDict()
+        self.failed_positions = set()
+        self.summary = {"input_reference_rows": len(frame), "invalid_reference_label_rows": int((~valid).sum()),
+                        "invalid_reference_spectrum_rows": 0, "reference_preparation_calls": 0,
+                        "reference_config_verified": self.config_verified, "peak_cache_limit": 4096}
+
+    def _prepare(self, position):
+        if position in self.failed_positions:
+            return None
+        if position in self.cache:
+            self.cache.move_to_end(position)
+            return self.cache[position]
+        row = self.frame.iloc[position]
+        try:
+            condition = _similarity_condition(row)
+            prepared = _prepare_similarity_spectrum(row, **{
+                k: self.config[k] for k in ("precursor_exclusion_da", "relative_intensity_floor", "max_peaks")
+            })
+        except (KeyError, TypeError, ValueError, OverflowError, FloatingPointError) as exc:
+            _fusion_issue(self.issues, "invalid_reference_spectrum", exc, reference_position=position)
+            self.failed_positions.add(position)
+            self.summary["invalid_reference_spectrum_rows"] += 1
+            return None
+        self.summary["reference_preparation_calls"] += 1
+        # Identical prepared signals give identical scores; CE is not a weight.
+        signature = (condition, prepared["mz"].tobytes(), prepared["p"].tobytes())
+        result = (condition, prepared, signature)
+        self.cache[position] = result
+        if len(self.cache) > 4096:
+            self.cache.popitem(last=False)
+        return result
+
+    def evidence(self, candidates, variants, query_rows, query_masses, molecule_id, ppm):
+        """Average best qualified matches over every original query spectrum."""
+        options = {k: self.config[k] for k in ("precursor_exclusion_da", "relative_intensity_floor", "max_peaks")}
+        queries = []
+        for query_position, row in query_rows:
+            try:
+                queries.append((_similarity_condition(row), _prepare_similarity_spectrum(row, **options)))
+            except (KeyError, TypeError, ValueError, OverflowError, FloatingPointError) as exc:
+                _fusion_issue(self.issues, "query_similarity_unavailable", exc,
+                              query_position=query_position, molecule_id=molecule_id)
+                queries.append(None)
+        grouped = {}
+        for item in variants:
+            position = item["position"]
+            identity = (item["key"], candidates.packed[position], item["mass"])
+            grouped.setdefault(identity, {"positions": [], "references": [], "signatures": set()})["positions"].append(position)
+        matched_refs = _CandidateIndex._mass_positions(self, query_masses, ppm)
+        for position in sorted(matched_refs.tolist()):
+            identity = (self.keys[position], self.packed[position], float(self.masses[position]))
+            group = grouped.get(identity)
+            if group is None:
+                continue
+            result = self._prepare(position)
+            if result is None:
+                continue
+            condition, prepared, signature = result
+            if signature not in group["signatures"]:
+                group["signatures"].add(signature)
+                group["references"].append((position, condition, prepared))
+
+        evidence = {}
+        for identity, group in grouped.items():
+            mass = identity[2]
+            best_matches = []
+            comparable_queries = 0
+            used_references = set()
+            for number, query in enumerate(queries):
+                if query is None:
+                    continue
+                query_mass = query_masses[number]
+                radius = query_mass * ppm * 1e-6
+                if not np.nextafter(query_mass - radius, -np.inf) <= mass <= np.nextafter(query_mass + radius, np.inf):
+                    continue
+                condition, prepared = query
+                references = [r for r in group["references"] if r[1] == condition]
+                if not references:
+                    continue
+                comparable_queries += 1
+                used_references.update(r[0] for r in references)
+                best = None
+                for position, _, reference in references:
+                    scores = _compare_similarity_spectra(prepared, reference, self.config["fragment_tolerance_da"])
+                    score, qi, ri = scores[self.config["score_method"]]
+                    qcov = float(prepared["p"][qi].sum())
+                    rcov = float(reference["p"][ri].sum())
+                    if (len(qi) < self.config["min_matched_peaks"] or score < self.config["min_similarity"]
+                            or qcov < self.config["min_query_coverage"] or rcov < self.config["min_reference_coverage"]):
+                        continue
+                    entry = {"query_row_position": query_rows[number][0], "reference_row_position": position,
+                             "similarity": score, "entropy_similarity": scores["entropy"][0],
+                             "cosine_similarity": scores["cosine"][0], "matched_peaks": len(qi),
+                             "query_coverage": qcov, "reference_coverage": rcov}
+                    if best is None or (-score, -len(qi), position) < (-best["similarity"], -best["matched_peaks"], best["reference_row_position"]):
+                        best = entry
+                if best is not None:
+                    best_matches.append(best)
+            result = {"spectral_score": sum(x["similarity"] for x in best_matches) / len(query_rows),
+                      "has_evidence": bool(best_matches), "n_supported_queries": len(best_matches),
+                      "n_comparable_queries": comparable_queries, "n_reference_spectra": len(used_references),
+                      "best_matches": best_matches}
+            for position in group["positions"]:
+                evidence[position] = result
+        return evidence
+
+
+def _fuse_candidate_variants(variants, evidence, config):
+    """Apply manual weights to each variant before reducing duplicate keys."""
+    result = []
+    for variant in variants:
+        data = evidence.get(variant["position"], {"spectral_score": 0.0, "has_evidence": False,
+                            "n_supported_queries": 0, "n_comparable_queries": 0,
+                            "n_reference_spectra": 0, "best_matches": []})
+        item = {**variant, **data, "transformer_score": variant["score"]}
+        item["score"] = config["transformer_weight"] * variant["score"] + config["similarity_weight"] * data["spectral_score"]
+        if not math.isfinite(item["score"]):
+            raise ValueError("Fusion produced a nonfinite score; reduce the manual weights.")
+        result.append(item)
+    return _reduce_candidate_keys(result)
 
 
 def _filter_submission_peaks(frame, max_peaks=127):
@@ -929,9 +1288,11 @@ def predict_submission(
     mass_tolerance_ppm: float = 10.0,
     batch_size: int = 32,
     device=None,
+    df_reference: pd.DataFrame | None = None,
+    fusion_config: Mapping | None = None,
     mass_aggregation: str = "median",
     on_insufficient: str = "error",
-    filter_peaks: bool = False,
+    filter_peaks: bool = True,
     show_progress: bool = True,
     verbose: bool = True,
 ) -> pd.DataFrame:
@@ -953,7 +1314,29 @@ def predict_submission(
         retained spectra of each molecule, even across batch boundaries.
     device : str or torch.device or None
         None selects CUDA if available, otherwise CPU. Inference uses eval
-        mode and inference_mode; no gradients, sigmoid or temperature scaling.
+        mode and inference_mode; no gradients, sigmoid or training-temperature
+        scaling. Fusion weights, when supplied, affect candidate scores only.
+    df_reference : pandas.DataFrame or None
+        Cleaned official reference spectra with canonicalize_inchikey14,
+        canonicalize_exact_mass, packed fingerprint and spectrum fields.
+        Supply together with fusion_config to enable manual score fusion.
+        References are associated by the exact (key, fingerprint, mass) tuple.
+    fusion_config : mapping or None
+        Requires explicit similarity_weight >= 0; transformer_weight defaults
+        to 1 and must be positive. Final variant score is transformer_weight
+        * fingerprint_dot_mean_logits + similarity_weight * spectral_score.
+        No weights are learned or read from the Transformer checkpoint.
+        spectral_score is the mean best qualified match over ALL molecule
+        spectra, with absent/invalid/unqualified spectral evidence contributing
+        zero. Same adduct/polarity and each individual observed-mass window
+        are required, including in union mode. Defaults: score_method='entropy',
+        fragment_tolerance_da=0.02, precursor_exclusion_da=1.6 (None disables),
+        relative_intensity_floor=0.001, max_peaks=127, min_matched_peaks=3,
+        min_similarity=0, min_query_coverage=0, min_reference_coverage=0.
+        Similarity uses a separate copy of raw query peaks and its own cuts.
+        All unique reference signals are compared; max-over-reference scores
+        can still favor candidates having more independent reference spectra.
+        similarity_weight=0 skips reference scoring; use this for a baseline.
     mass_aggregation : {'median', 'union'}, default 'median'
         Median uses one median neutral mass per molecule. Union accepts a
         candidate matching any retained spectrum's neutral-mass window.
@@ -962,12 +1345,12 @@ def predict_submission(
         fewer answers when necessary, including '' for zero candidates, and
         records each shortfall in attrs['issues']. No repeats or out-of-window
         fillers are inserted and no mass window is widened automatically.
-    filter_peaks : bool, default False
-        Optionally remove fragments above precursor+2 Da or below 0.1% of
+    filter_peaks : bool, default True
+        Before Transformer encoding, remove fragments above precursor+2 Da or below 0.1% of
         the original maximum intensity, cap to the checkpoint's max_peaks,
-        then renormalize. Capping occurs before peak-count metadata, matching
+        then renormalize. This now defaults to True. Capping occurs before peak-count metadata, matching
         the training-cleaning order. Spectra with fewer
-        than five remaining peaks are retained; empty spectra raise. In either
+        than five remaining peaks are retained and reported; empty spectra raise. In either
         mode the checkpoint encoding selects its strongest max_peaks peaks,
         applies the original intensity/Fourier/metadata transformations.
     show_progress, verbose : bool, default True
@@ -982,14 +1365,21 @@ def predict_submission(
         choose the highest-scoring variant's existing canonicalize_smiles.
         Variant ties use SMILES/mass/input position; tied keys use key order.
         attrs['issues'] and attrs['molecule_diagnostics'] are record lists;
-        attrs['inference_summary'] records settings and counts. No file is saved.
+        attrs['inference_summary'] records settings and counts. When fusion is
+        enabled, attrs['ranking_diagnostics'] lists top-25 component scores,
+        supporting reference/query positions and match diagnostics;
+        attrs['reference_summary'] reports reference checking/cache counts.
+        No file is saved. Invalid references and query-similarity failures are
+        recorded; query failures never remove that query's Transformer logits.
 
     Notes
     -----
     Uses float64 observed precursor/adduct masses including electron correction,
     independently of the float32 precursor used by the trained Fourier inputs.
-    Candidate scoring is binary fingerprint dot mean raw logits, accumulated
-    in float64. All mass matches are scored before selecting distinct keys.
+    Candidate scoring starts with binary fingerprint dot mean raw logits,
+    accumulated in float64. Optional manual spectral evidence is fused for
+    each mass-matched variant before selecting distinct keys. Missing evidence
+    never incurs a penalty and is explicitly distinguished in diagnostics.
     These are ranked predictions, not a measured MRR (test labels are unknown).
     Unsupported candidate data, checkpoint or spectrum inputs raise explicitly;
     no invalid spectrum is silently omitted from a molecule's average.
@@ -1002,11 +1392,25 @@ def predict_submission(
             raise TypeError(f"{name} must be a boolean.")
     if mass_aggregation not in {"median", "union"} or on_insufficient not in {"error", "allow"}:
         raise ValueError("Choose mass_aggregation='median'/'union' and on_insufficient='error'/'allow'.")
+    if (df_reference is None) != (fusion_config is None):
+        raise ValueError("Supply both df_reference and fusion_config to enable fusion, or neither.")
+    fusion = None if fusion_config is None else _validate_fusion_config(fusion_config)
+    issues = []
+    reference = None
+    if fusion is not None:
+        if not isinstance(df_reference, pd.DataFrame):
+            raise TypeError("df_reference must be a pandas DataFrame.")
+        if fusion["similarity_weight"] > 0:
+            # Fail before expensive model inference if the optional dependency is absent.
+            from scipy.optimize import linear_sum_assignment
+
+            reference = _ReferenceIndex(df_reference, fusion, issues)
     index = _CandidateIndex(df_candidate)
     index._mass_positions(1., mass_tolerance_ppm)  # Validate ppm even for empty input.
     test_path = Path(test_path).expanduser()
     columns = ["molecule_id", *_SPECTRUM_INPUT_COLUMNS]
     spectra = pd.read_parquet(test_path, columns=columns)
+    raw_spectra = spectra
     invalid_ids = np.flatnonzero(~spectra["molecule_id"].map(lambda value: isinstance(value, str) and bool(value.strip())).to_numpy(dtype=bool))
     if invalid_ids.size:
         raise ValueError(f"Invalid molecule_id at test positions {invalid_ids[:10].tolist()}.")
@@ -1019,12 +1423,18 @@ def predict_submission(
     neutral_masses = np.asarray(neutral_masses, dtype=np.float64)
     model, encoder, config = _load_checkpoint(checkpoint_path, device=device)
     if filter_peaks:
-        spectra = _filter_submission_peaks(spectra, max_peaks=config["max_peaks"])
+        try:
+            spectra = _filter_submission_peaks(spectra, max_peaks=config["max_peaks"])
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Invalid test spectra during training-style peak filtering: {exc}") from exc
+        for position in np.flatnonzero(spectra["ms2_mzs"].map(len).to_numpy() < 5):
+            issues.append({"row_position": int(position), "molecule_id": spectra.iloc[position]["molecule_id"],
+                           "issue_code": "fewer_than_five_peaks", "severity": "warning", "action": "keep_spectrum",
+                           "message": "Fewer than five peaks remain; kept for inference rather than dropping the test spectrum."})
     molecule_ids = spectra["molecule_id"].drop_duplicates().tolist()
     molecule_to_position = {key: i for i, key in enumerate(molecule_ids)}
     sums = np.zeros((len(molecule_ids), 2048), dtype=np.float64)
     counts = np.zeros(len(molecule_ids), dtype=np.int64)
-    issues = []
     model.eval()
     encoder.eval()
     with torch.inference_mode(), tqdm(total=len(spectra), desc="Predict spectrum logits", unit="spectrum", disable=not show_progress) as progress:
@@ -1048,18 +1458,39 @@ def predict_submission(
             np.add.at(sums, destinations, logits)
             np.add.at(counts, destinations, 1)
             progress.update(len(frame))
-    rows, diagnostics, shortages = [], [], []
+    rows, diagnostics, shortages, ranking_diagnostics = [], [], [], []
     mass_groups = {key: [] for key in molecule_ids}
-    for key, mass in zip(spectra["molecule_id"], neutral_masses):
+    query_positions = {key: [] for key in molecule_ids}
+    for position, (key, mass) in enumerate(zip(spectra["molecule_id"], neutral_masses)):
         mass_groups[key].append(float(mass))
+        query_positions[key].append(position)
     with tqdm(total=len(molecule_ids), desc="Rank molecular candidates", unit="molecule", disable=not show_progress) as progress:
         for number, molecule_id in enumerate(molecule_ids):
             masses = np.asarray(mass_groups[molecule_id], dtype=np.float64)
             median_mass = float(np.median(masses))
             query = median_mass if mass_aggregation == "median" else masses
             matched = index._mass_positions(query, mass_tolerance_ppm)
-            ranked = index._rank_positions(sums[number] / counts[number], matched)
+            if fusion is None:
+                ranked = index._rank_positions(sums[number] / counts[number], matched)
+            else:
+                variants = index._score_positions(sums[number] / counts[number], matched)
+                evidence = {} if reference is None else reference.evidence(
+                    index, variants, [(p, raw_spectra.iloc[p]) for p in query_positions[molecule_id]],
+                    masses, molecule_id, mass_tolerance_ppm,
+                )
+                ranked = _fuse_candidate_variants(variants, evidence, fusion)
             selected = ranked[:25]
+            if fusion is not None:
+                for rank, item in enumerate(selected, 1):
+                    ranking_diagnostics.append({
+                        "molecule_id": molecule_id, "rank": rank, "key": item["key"], "smiles": item["smiles"],
+                        "candidate_position": item["position"], "mass": item["mass"],
+                        "transformer_score": item["transformer_score"], "spectral_score": item["spectral_score"],
+                        "fusion_score": item["score"], "has_evidence": item["has_evidence"],
+                        "n_supported_queries": item["n_supported_queries"],
+                        "n_comparable_queries": item["n_comparable_queries"],
+                        "n_reference_spectra": item["n_reference_spectra"], "best_matches": item["best_matches"],
+                    })
             rows.append({"molecule_id": molecule_id, "smiles": ";".join(item["smiles"] for item in selected)})
             diagnostics.append({
                 "molecule_id": molecule_id, "n_spectra": int(counts[number]),
@@ -1086,6 +1517,13 @@ def predict_submission(
         "candidate_config_verified": index.config_verified,
         "checkpoint_path": str(Path(checkpoint_path).expanduser().resolve()),
     }
+    if fusion is not None:
+        result.attrs["ranking_diagnostics"] = ranking_diagnostics
+        result.attrs["reference_summary"] = (dict(reference.summary) if reference is not None else
+                                             {"input_reference_rows": len(df_reference), "scoring_skipped_zero_weight": True})
+        result.attrs["inference_summary"].update({"fusion_enabled": True, "fusion_config": fusion,
+                                                  "fusion_weights_calibrated": False,
+                                                  "similarity_query_input": "raw_spectra_before_transformer_filtering"})
     if verbose:
         summary = result.attrs["inference_summary"]
         print(f"Submission: {len(spectra):,} spectra -> {len(result):,} molecules; {len(shortages):,} below 25 candidates, {summary['molecules_with_no_candidates']:,} without candidates.")

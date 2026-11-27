@@ -273,7 +273,7 @@ if not df_matches.empty:
 
 ## 独立模块：生成候选排序提交
 
-`Scripts/tools/spectrum_submission.py` 自包含模型、编码、checkpoint 加载、中性质量换算和候选排序实现，不导入其他 tools 模块。运行只依赖 Python 标准库和项目已有的 NumPy、Pandas、PyTorch、tqdm、Parquet 引擎，**无需安装 RDKit**。七种元素的单同位素原子质量固定为训练使用的 RDKit 2026.03.3 的精确浮点值，质量运算顺序及电子修正保持一致。候选配置里的 `rdkit_version` 仍用于核对指纹生成来源，只是元数据，不是推理环境的安装要求。使用下面的直接导入方式也不会先执行 `tools/__init__.py`：
+`Scripts/tools/spectrum_submission.py` 自包含模型、编码、checkpoint 加载、中性质量换算、谱图相似度和候选排序实现，不导入其他 tools 模块。纯 Transformer 运行只依赖 Python 标准库和项目已有的 NumPy、Pandas、PyTorch、tqdm、Parquet 引擎；开启非零相似度融合额外使用 SciPy，**无需安装 RDKit**。七种元素的单同位素原子质量固定为训练使用的 RDKit 2026.03.3 的精确浮点值，质量运算顺序及电子修正保持一致。候选配置里的 `rdkit_version` 仍用于核对指纹生成来源，只是元数据，不是推理环境的安装要求。使用下面的直接导入方式也不会先执行 `tools/__init__.py`：
 
 ```python
 from pathlib import Path
@@ -298,7 +298,7 @@ dfresult = predict_submission(
     device=None,                 # 自动选择 CUDA；不可用时使用 CPU
     mass_aggregation='median',   # 或 'union'：任意单谱质量窗口命中即可
     on_insufficient='error',     # 或 'allow'：允许不足 25 个，零候选为 ''
-    filter_peaks=False,
+    filter_peaks=True,           # 默认开启训练时的峰过滤、截断和重新归一化
     show_progress=True,
     verbose=True,
 )
@@ -308,7 +308,7 @@ dfresult = predict_submission(
 
 模型必须使用本项目保存的完整 checkpoint v1，内含 feature_config v4 和 model_state_dict；仅权重字典无法确定训练词表与编码参数。加载使用 `weights_only=True`，核对配置签名并严格加载模型权重。训练的逐峰、元数据、Fourier 和模型输入顺序保持一致，模型以 eval/inference_mode 执行。
 
-`filter_peaks=False` 直接复用已有逐峰编码，选择最强的 config.max_peaks 个峰、按最大强度归一化后开平方。`True` 则先执行原始强度的 0.1% 阈值、前体+2 Da 上限、最强 max_peaks 截断并重新归一化，再编码；峰数元数据在这些清洗步骤之后计算。为了覆盖测试分子，非空但少于 5 峰的谱仍参与推理。空谱、非法数组或不能编码的谱明确报错，避免默默少算某些谱的平均值。
+`filter_peaks` **现在默认 True**：先执行原始强度的 0.1% 阈值、前体+2 Da 上限、最强 config.max_peaks 截断并重新归一化，再编码；峰数元数据在这些清洗步骤之后计算。相对阈值使用过滤前的最高强度，清洗后按保留峰的最大强度重新归一化，随后由组批执行一次平方根变换和训练配置指定的 Fourier 编码。`False` 适用于已经按相同规则处理好的输入，跳过额外过滤但仍执行 checkpoint 的组批/编码。为了覆盖测试分子，非空但少于 5 峰的谱仍参与推理，并登记 `fewer_than_five_peaks`；这是与训练样本删除规则的明确区别。空谱、非法数组或不能编码的谱明确报错，避免默默少算某些谱的平均值。
 
 按 molecule_id 汇总全部谱图的原始 2048 位 logits，先求算术平均，不做 sigmoid、不除以训练温度。质量独立使用原始 float64 precursor_mz 和 adduct 换算，包含电子质量修正；支持 `[M+H]+`、`[M+NH4]+`、`[M-H2O+H]+`、`[M-2H2O+H]+`、`[M+Na]+`、`[M+K]+`、`[M-H]-`、`[M-H2O-H]-`、`[M+CH2O2-H]-`、`[M+Cl]-`。
 
@@ -326,6 +326,59 @@ df_prediction_issues = pd.DataFrame(dfresult.attrs['issues'])
 # 用户决定保存时再运行：列顺序与 sample_submission.csv 一致。
 dfresult.to_csv(project / 'submission.csv', index=False)
 ```
+
+### 可选：手动权重融合参考谱图
+
+同时传入 `df_reference=df_extra_cleaned` 和 `fusion_config` 开启融合；只传一个会报错。不传这两个参数仍是纯 Transformer 排序。当前按用户选择使用手动权重，没有校准训练函数，不自动从 `best.pt` 读取或推断融合系数。
+
+```python
+fusion_config = {
+    'transformer_weight': 1.0,
+    'similarity_weight': 10.0,  # 仅是可运行示例，未验证为最佳；必须显式提供
+    'score_method': 'entropy', # 可改为 'cosine'
+    'fragment_tolerance_da': 0.02,
+    'precursor_exclusion_da': 1.6,
+    'min_matched_peaks': 3,
+}
+
+dfresult = predict_submission(
+    df_candidate=df_candidate,
+    test_path=project / 'Data' / 'test.parquet',
+    checkpoint_path=checkpoint,
+    df_reference=df_extra_cleaned,
+    fusion_config=fusion_config,
+    filter_peaks=True,
+    mass_tolerance_ppm=10.0,
+    batch_size=32,
+    on_insufficient='error',
+)
+
+df_scores = pd.DataFrame(dfresult.attrs['ranking_diagnostics'])
+df_prediction_issues = pd.DataFrame(dfresult.attrs['issues'])
+display(df_scores.head(25))
+display(df_prediction_issues)
+print(dfresult.attrs['reference_summary'])
+```
+
+候选变体 (v) 的分数为 `F(v) = transformer_weight * T(v) + similarity_weight * E(v)`。`T` 仍是候选指纹点乘同分子平均原始 logits。`E` 是对**每张**查询谱分别取该变体的最佳合格参考谱相似度，再除以该分子的全部查询谱张数。因此 E 在 0–1 之间；参考缺失、条件不匹配、质量不匹配、相似度预处理失败或匹配门槛未达标的查询贡献 0，依然保留在分母中。比如三张查询中只有一张得到 0.9 分，E=0.3，不是 0.9。相似度是额外支持，不给缺少参考谱的候选扣分；其他获得证据的候选仍可能超过它。
+
+`transformer_weight` 必须大于 0，`similarity_weight` 必须非负且显式提供。两者是不同分数尺度的乘数，不是“占比”，不要求和为 1；不能把它们当训练时的排序温度或 lambda。`similarity_weight=0` 跳过整个谱库打分，给出纯 Transformer 排序，适合对照。当前权重未经校准，结果 metadata 明确记录 `fusion_weights_calibrated=False`，不宣称融合已经提高比赛 MRR。
+
+两路预处理互相独立：模型读取按训练规则清洗后的峰；相似度使用原始查询谱的独立处理结果，移除 `m/z >= precursor_mz - precursor_exclusion_da`，合并完全相同 m/z、弱峰过滤、限峰及 L1 归一化，再进行加权谱熵/平方根 cosine 的最优一对一匹配。相似度核与 `spectrum_similarity.py` 有数值对照测试，但提交模块不导入该文件，复制单个 `spectrum_submission.py` 到 Kaggle 即可使用。相似度的前体区域移除不会改变 Transformer 的输入或 logits。
+
+除示例参数外，fusion_config 还接受 `relative_intensity_floor=0.001`、`max_peaks=127`、`min_similarity=0.0`、`min_query_coverage=0.0`、`min_reference_coverage=0.0`。后三项范围0–1，均为匹配资格门槛；匹配峰数和强度覆盖率按照当前 score_method 的配对方案计算。`precursor_exclusion_da=None` 关闭相似度前体区域过滤，`max_peaks=None` 关闭相似度限峰。这里固定要求相同 adduct 和极性，不支持直接混合不同 adduct。碰撞能不参与参考选择或加权。
+
+参考谱按 **InChIKey14、256字节指纹、准确质量全部相同**关联到候选变体，不借用同键其他指纹/质量变体的证据。双方应使用相同规范化/指纹流程；参考谱标签应直接来自清洗结果，不重新计算。即使采用 union 候选窗口，某张查询也只能为落在它自己的10 ppm窗口内的变体提供证据。全部候选变体先融合，再按 key 选最高融合分，最后截前25名；输出 winning variant 已有的 SMILES。
+
+同变体、同条件下，经过相似度预处理后完全相同的信号只比较一次。不同结构的相同信号保留不确定性，不跨结构去重。所有独立有效参考谱都会参与最佳匹配选择，没有先截参考前N行；独立参考谱数量多的候选仍可能有最大值偏差，因此输出 `n_reference_spectra` 供评估，尚未声称做了统计校正。若用带标签的库谱当查询做评估，须从 df_reference 中自行排除查询自身及复制谱图；函数不会凭索引推测身份。
+
+新增诊断在 attrs 中，不改变提交CSV的两列结构：
+
+- `ranking_diagnostics`：前25个不同结构的 `transformer_score`、`spectral_score`、`fusion_score`、`has_evidence`、`n_supported_queries`、`n_comparable_queries`、`n_reference_spectra`，以及 `best_matches` 中的目标/参考原始行位置、匹配峰数、相似度和强度占比。`candidate_position` 对应输入候选表的 iloc 位置。
+- `reference_summary`：参考库行数、无效标签/谱图数量、峰预处理调用次数及最多4096条的缓存上限。缓存淘汰后重新处理会增加调用次数，不将其冒充独立谱图数。
+- `issues`：新增 `invalid_reference_label`、`invalid_reference_spectrum`、`query_similarity_unavailable`。参考标签全表检查，峰只对质量命中且关联到候选的行检查。坏参考跳过并登记；查询若只在相似度分支失败，则继续保留 Transformer logits。模型输入本身无效依然报错停止。
+
+参考库质量列只索引一次，指纹保持256字节形式，仅对质量命中的参考谱读取峰数组。不会每张查询重新扫描完整峰库，也不会自动写出任何预测或诊断文件。
 
 ## 已有训练表时的准备与训练
 

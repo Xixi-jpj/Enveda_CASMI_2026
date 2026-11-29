@@ -6,3 +6,4 @@ from .fingerprints import (
     save_fingerprint_vocabulary,
     load_fingerprint_vocabulary,
 )
+from .submission import predict_submission

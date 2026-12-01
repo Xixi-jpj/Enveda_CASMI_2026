@@ -1,10 +1,15 @@
 """Four-head spectrum Transformer, structure-balanced training and checkpoint resume.
 
-fit_transformer_v1 accepts the three fingerprinted DataFrames and a save folder.
+fit_transformer_v1 accepts fingerprinted train/test DataFrames and a save folder;
+the final-validation DataFrame is only needed when its evaluation is enabled.
 It saves last.pt after every completed epoch and independent epoch_XXXX.pt
-archives every 10 epochs by default. Resume with the same DataFrames and
+archives every 10 epochs by default. checkpoint_every=False disables archives;
+df_final_validation=None or False skips final evaluation. best.pt and last.pt remain
+enabled independently of these settings.
+Resume with the same DataFrames and
 resume_from pointing to last.pt or an epoch archive; no caller-side optimizer,
-scheduler or model reconstruction is required.
+scheduler or model reconstruction is required. Explicit training settings can
+be changed on resume; omitted settings inherit the checkpoint configuration.
 """
 
 from copy import deepcopy
@@ -843,6 +848,24 @@ def _v1_data_collision(value):
         return missing, (), "Collision energy could not be converted to a numeric list."
 
 
+def _v1_data_collision_fast(value):
+    """Encode already-cleaned energy values without a per-row validity audit."""
+    missing = np.asarray([0, 0, 0, 0, 1], dtype=np.float32)
+    if value is None or value is pd.NA:
+        return missing, ()
+    if np.isscalar(value) and not isinstance(value, (str, bytes)) and bool(pd.isna(value)):
+        return missing, ()
+    values = np.asarray(value, dtype=np.float64)
+    if values.ndim == 0:
+        values = values.reshape(1)
+    if not values.size:
+        return missing, ()
+    mean = float((values / len(values)).sum())
+    features = np.asarray([mean / 100, values.min() / 100, values.max() / 100,
+                           len(values) / 10, 0], dtype=np.float32)
+    return features, tuple(sorted(float(x) for x in values))
+
+
 def _v1_data_issue(split, field, code, message, *, position=None, frame=None,
                    key=None, smiles=None, action="drop", severity="error"):
     return {
@@ -853,8 +876,9 @@ def _v1_data_issue(split, field, code, message, *, position=None, frame=None,
     }
 
 
-def _v1_data_audit_split(frame, name, dimensions, parents, target_cache, smiles_keys,
-                          max_peaks, show_progress, issues):
+def _v1_data_prepare_split(frame, name, dimensions, parents, target_cache, smiles_keys,
+                          max_peaks, show_progress, issues, *, audit):
+    """Build identical grouped inputs/signatures, optionally auditing each spectrum."""
     source = frame.loc[:, _V1_DATA_COLUMNS].copy(deep=False)
     source.attrs = {}
     columns = {column: source[column].to_numpy(copy=False) for column in source}
@@ -876,7 +900,8 @@ def _v1_data_audit_split(frame, name, dimensions, parents, target_cache, smiles_
     target_digests = {}
     _v1_data_hash_feed(source_digest, _v1_data_json_text({"split": name, "max_peaks": max_peaks,
                                                         "head_dimensions": dimensions}))
-    for position in tqdm(range(n_rows), desc=f"Audit {name}", unit="spectrum", disable=not show_progress):
+    description = f"Audit {name}" if audit else f"Prepare {name} (audit disabled)"
+    for position in tqdm(range(n_rows), desc=description, unit="spectrum", disable=not show_progress):
         key = columns["cleaned_inchikey14"][position]
         smiles = columns["cleaned_smiles"][position]
         _v1_data_hash_feed(source_digest, _v1_data_json_text([
@@ -916,52 +941,71 @@ def _v1_data_audit_split(frame, name, dimensions, parents, target_cache, smiles_
                       "Identical cleaned SMILES has different four-head labels.", "block_training")
                 continue
             target_cache[smiles] = normalized
-        try:
-            mz = np.asarray(columns["ms2_mzs"][position])
-            intensities = np.asarray(columns["ms2_normalized_intensities"][position])
-            if (mz.ndim != 1 or intensities.ndim != 1 or not mz.size
-                    or mz.dtype.kind not in "iuf" or intensities.dtype.kind not in "iuf"):
-                issue("peaks", "invalid_peak_arrays", "Peak arrays must be nonempty one-dimensional numeric arrays.")
+        if audit:
+            try:
+                mz = np.asarray(columns["ms2_mzs"][position])
+                intensities = np.asarray(columns["ms2_normalized_intensities"][position])
+                if (mz.ndim != 1 or intensities.ndim != 1 or not mz.size
+                        or mz.dtype.kind not in "iuf" or intensities.dtype.kind not in "iuf"):
+                    issue("peaks", "invalid_peak_arrays", "Peak arrays must be nonempty one-dimensional numeric arrays.")
+                    continue
+                if len(mz) != len(intensities):
+                    issue("peaks", "peak_length_mismatch", "Fragment m/z and intensity arrays have different lengths.")
+                    continue
+                if not np.isfinite(mz).all() or (mz <= 0).any():
+                    issue("ms2_mzs", "invalid_fragment_mz", "Fragment m/z must be finite and positive.")
+                    continue
+                if not np.isfinite(intensities).all() or (intensities < 0).any():
+                    issue("ms2_normalized_intensities", "invalid_intensity", "Intensities must be finite and nonnegative.")
+                    continue
+                maximum = float(intensities.max())
+                if maximum <= 0:
+                    issue("ms2_normalized_intensities", "all_zero_intensity", "At least one peak must have positive intensity.")
+                    continue
+                if maximum > 1 + 1e-6:
+                    issue("ms2_normalized_intensities", "intensity_out_of_range", "Normalized intensity exceeds 1 + 1e-6.")
+                    continue
+                value = columns["precursor_mz"][position]
+                if isinstance(value, (str, bytes, bool, np.bool_)) or not np.isscalar(value):
+                    raise ValueError("Precursor m/z must be a numeric scalar.")
+                precursor = float(value)
+                if not np.isfinite(precursor) or precursor <= 0:
+                    raise ValueError("Precursor m/z must be finite and positive.")
+            except (TypeError, ValueError, OverflowError) as exc:
+                issue("peaks_or_precursor", "invalid_spectrum_values", exc)
                 continue
-            if len(mz) != len(intensities):
-                issue("peaks", "peak_length_mismatch", "Fragment m/z and intensity arrays have different lengths.")
-                continue
-            if not np.isfinite(mz).all() or (mz <= 0).any():
-                issue("ms2_mzs", "invalid_fragment_mz", "Fragment m/z must be finite and positive.")
-                continue
-            if not np.isfinite(intensities).all() or (intensities < 0).any():
-                issue("ms2_normalized_intensities", "invalid_intensity", "Intensities must be finite and nonnegative.")
-                continue
-            maximum = float(intensities.max())
-            if maximum <= 0:
-                issue("ms2_normalized_intensities", "all_zero_intensity", "At least one peak must have positive intensity.")
-                continue
-            if maximum > 1 + 1e-6:
-                issue("ms2_normalized_intensities", "intensity_out_of_range", "Normalized intensity exceeds 1 + 1e-6.")
-                continue
-            value = columns["precursor_mz"][position]
-            if isinstance(value, (str, bytes, bool, np.bool_)) or not np.isscalar(value):
-                raise ValueError("Precursor m/z must be a numeric scalar.")
-            precursor = float(value)
-            if not np.isfinite(precursor) or precursor <= 0:
-                raise ValueError("Precursor m/z must be finite and positive.")
-        except (TypeError, ValueError, OverflowError) as exc:
-            issue("peaks_or_precursor", "invalid_spectrum_values", exc)
-            continue
-        if len(mz) > max_peaks:
+        else:
+            # Grouping and resume hashing still need arrays, not full scans.
+            # Collate/model batch validation remains active before each forward.
+            try:
+                mz = np.asarray(columns["ms2_mzs"][position])
+                intensities = np.asarray(columns["ms2_normalized_intensities"][position])
+                precursor = float(columns["precursor_mz"][position])
+                len(mz)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"Cannot prepare {name} row {position} with input audit disabled; "
+                                 "use skip_audit=False to inspect invalid data.") from exc
+        if audit and len(mz) > max_peaks:
             issue("peaks", "peak_cap_applied", f"Batch encoding will retain the strongest {max_peaks} of {len(mz)} peaks.",
                   "mark", "warning")
-        energy, energy_signature, energy_problem = _v1_data_collision(columns["collision_energy_ev"][position])
-        if energy_problem:
-            issue("collision_energy_ev", "invalid_collision_energy", energy_problem, "mark", "warning")
+        if audit:
+            energy, energy_signature, energy_problem = _v1_data_collision(columns["collision_energy_ev"][position])
+            if energy_problem:
+                issue("collision_energy_ev", "invalid_collision_energy", energy_problem, "mark", "warning")
+        else:
+            try:
+                energy, energy_signature = _v1_data_collision_fast(columns["collision_energy_ev"][position])
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"Cannot encode {name} row {position} collision energy with input audit disabled; "
+                                 "use skip_audit=False to inspect invalid data.") from exc
         adduct_value = columns["adduct"][position]
         adduct = adduct_value.strip() if isinstance(adduct_value, str) and adduct_value.strip() else None
-        if adduct is None:
+        if audit and adduct is None:
             issue("adduct", "missing_or_invalid_adduct", "The adduct category will use unknown ID 0.", "mark", "warning")
         mode_value = columns["ionization_mode"][position]
         mode = mode_value.strip().lower() if isinstance(mode_value, str) else ""
         mode_id = {"positive": 1, "negative": 2}.get(mode, 0)
-        if mode_id == 0:
+        if audit and mode_id == 0:
             issue("ionization_mode", "unknown_ionization_mode", "The ionization mode will use unknown ID 0.", "mark", "warning")
         condition = (adduct or "", mode_id, energy_signature)
         if condition not in condition_codes:
@@ -1009,29 +1053,47 @@ def _v1_data_audit_split(frame, name, dimensions, parents, target_cache, smiles_
         "name": name, "frame": source, "variants": variants, "by_key": dict(by_key),
         "row_cache": cache, "raw_keys": raw_keys, "n_spectra": int(cache["accepted_mask"].sum()),
         "n_input_spectra": n_rows, "head_dimensions": dict(dimensions), "max_peaks": max_peaks,
-        "source_signature": source_digest.hexdigest(),
+        "source_signature": source_digest.hexdigest(), "audited": audit,
     }
+
+
+def _v1_data_audit_split(frame, name, dimensions, parents, target_cache, smiles_keys,
+                         max_peaks, show_progress, issues):
+    return _v1_data_prepare_split(frame, name, dimensions, parents, target_cache, smiles_keys,
+                                  max_peaks, show_progress, issues, audit=True)
+
+
+def _v1_data_fast_split(frame, name, dimensions, parents, target_cache, smiles_keys,
+                        max_peaks, show_progress, issues):
+    return _v1_data_prepare_split(frame, name, dimensions, parents, target_cache, smiles_keys,
+                                  max_peaks, show_progress, issues, audit=False)
 
 
 def prepare_transformer_v1_data(
     df_train: pd.DataFrame,
     df_test: pd.DataFrame,
-    df_final_validation: pd.DataFrame,
+    df_final_validation: pd.DataFrame | None = None,
     *,
     vocabulary=None,
     max_peaks: int = 255,
+    skip_audit: bool = False,
     show_progress: bool = True,
     verbose: bool = True,
 ) -> dict:
-    """Audit three new-format tables and prepare structure-balanced spectrum bags.
+    """Prepare structure-balanced spectrum bags, optionally auditing all tables.
 
     Parameters
     ----------
-    df_train, df_test, df_final_validation : pandas.DataFrame
+    df_train, df_test : pandas.DataFrame
         Cleaned spectra with cleaned_smiles, cleaned_inchikey14, the four
         fingerprint columns and peak/precursor/adduct/mode/collision_energy_ev
         columns. Exact masses, formulas, source and instrument are not model
         inputs. Original indices and row positions are retained for tracing.
+    df_final_validation : pandas.DataFrame or None, default None
+        Optional final-validation table with the same columns. None skips its
+        preparation and leaves final-validation data and summary as None. A
+        supplied table follows skip_audit, just like train/test. An empty table
+        or a table with no usable rows still blocks training.
     vocabulary : dict, JSON path or None, default None
         The frozen training vocabulary. None uses the training frame's
         fingerprint_vocabulary attr, and then every split must carry matching
@@ -1040,7 +1102,18 @@ def prepare_transformer_v1_data(
         are never inferred from the largest observed positive-bit position.
     max_peaks : int, default 255
         Batch peak cap, using the strongest peaks. Exceeding this value is
-        recorded as a warning; the source peak arrays are not rewritten.
+        recorded as a warning when auditing; source arrays are not rewritten.
+    skip_audit : bool, default False
+        False audits individual spectra in every supplied split (train, test
+        and optional final validation), reporting metadata/peak problems.
+        True trusts previously checked spectra in all three splits and skips
+        full peak, precursor and energy validity scans and per-row warnings.
+        Required columns, vocabulary, structure/key/label consistency, unique
+        labels and train/test overlap are still checked. Condition encoding,
+        grouping and content signatures are still built, so this is not zero
+        preparation work. The same setting controls all supplied splits.
+        Batch/model validation remains active; malformed trusted inputs may
+        raise later instead of appearing in df_issues during preparation.
     show_progress, verbose : bool, default True
         Display split input-audit progress and print retained/dropped/marked
         counts, structural counts and any conditions blocking training.
@@ -1048,19 +1121,23 @@ def prepare_transformer_v1_data(
     Returns
     -------
     prepared : dict
-        train/test/final_validation contain variants, by_key, retained source
-        tables and compact audit caches. Only one packed/sparse target is kept
+        Supplied splits contain variants, by_key, retained source tables and
+        compact audit caches; final_validation is None when not supplied.
+        source_signatures includes only supplied splits, and final overlap
+        counts are None when final validation is absent.
+        Only one packed/sparse target is kept
         per SMILES. bit_frequencies weights each accepted training key equally
         and then each of its accepted SMILES variants equally, independently
         of spectrum counts. adduct_to_id is fitted on accepted training spectra
         only, with 0 reserved for unknown categories. df_issues records issues;
         ready is False for structural conflicts, train/test key overlap or an
-        empty usable split. Final-validation overlap is allowed.
+        empty usable supplied split. Final-validation overlap is allowed.
 
     Notes
     -----
-    This is input validation, not another chemical/spectral cleaning pass.
-    Invalid peak arrays, precursor values and labels drop their spectrum row.
+    This is input preparation, not another chemical/spectral cleaning pass.
+    With skip_audit=False, invalid peak arrays, precursor values and labels
+    drop their spectrum row.
     Intensities must be finite, nonnegative, have a positive maximum and not
     exceed 1 + 1e-6. Values below a maximum of one are not renormalized; sqrt/log
     transforms belong inside the model. Missing collision energy is legitimate;
@@ -1076,7 +1153,11 @@ def prepare_transformer_v1_data(
     max_peaks = _v1_data_positive_integer(max_peaks, "max_peaks")
     if not isinstance(show_progress, bool) or not isinstance(verbose, bool):
         raise TypeError("show_progress and verbose must be boolean.")
-    frames = {"train": df_train, "test": df_test, "final_validation": df_final_validation}
+    if not isinstance(skip_audit, bool):
+        raise TypeError("skip_audit must be boolean.")
+    frames = {"train": df_train, "test": df_test}
+    if df_final_validation is not None:
+        frames["final_validation"] = df_final_validation
     for name, frame in frames.items():
         if not isinstance(frame, pd.DataFrame):
             raise TypeError(f"{name} must be a pandas DataFrame.")
@@ -1101,18 +1182,18 @@ def prepare_transformer_v1_data(
     dimensions = {name: vocabulary["heads"][name]["n_bits"] for name in HEAD_NAMES}
     parents = _v1_data_threshold_parents(vocabulary)
     issues, cache, smiles_keys = [], {}, {}
-    splits = {
-        name: _v1_data_audit_split(frame, name, dimensions, parents, cache, smiles_keys,
-                                    max_peaks, show_progress, issues)
-        for name, frame in frames.items()
-    }
+    splits = {}
+    for name, frame in frames.items():
+        prepare_split = _v1_data_fast_split if skip_audit else _v1_data_audit_split
+        splits[name] = prepare_split(frame, name, dimensions, parents, cache, smiles_keys,
+                                     max_peaks, show_progress, issues)
     train = splits["train"]
     overlap = train["raw_keys"] & splits["test"]["raw_keys"]
     for key in sorted(overlap):
         issues.append(_v1_data_issue("train/test", "cleaned_inchikey14", "train_test_structure_overlap",
                                      "A structure key occurs in both training and internal test input, including rejected rows.",
                                      key=key, action="block_training"))
-    for name in ("train", "test", "final_validation"):
+    for name in splits:
         if not splits[name]["n_spectra"]:
             issues.append(_v1_data_issue(name, "spectra", "empty_usable_split", "No valid spectra remain in this split.",
                                          action="block_training"))
@@ -1121,6 +1202,10 @@ def prepare_transformer_v1_data(
                     if train["row_cache"]["adduct"][position] is not None})
     adduct_to_id = {value: number + 1 for number, value in enumerate(names)}
     for name in ("test", "final_validation"):
+        if name not in splits:
+            continue
+        if skip_audit:
+            continue
         split = splits[name]
         for position in np.flatnonzero(split["row_cache"]["accepted_mask"]):
             adduct = split["row_cache"]["adduct"][position]
@@ -1145,7 +1230,7 @@ def prepare_transformer_v1_data(
         np.clip(values, 0, 1, out=values)
     issue_frame = pd.DataFrame(issues, columns=_V1_DATA_ISSUE_COLUMNS)
     issue_frame["row_position"] = pd.array(issue_frame["row_position"], dtype="Int64")
-    summary = {}
+    summary = {"final_validation": None, "skip_audit": skip_audit}
     for name, split in splits.items():
         marked = {int(issue["row_position"]) for issue in issues
                   if issue["split"] == name and issue["action"] == "mark" and issue["row_position"] is not None}
@@ -1156,8 +1241,9 @@ def prepare_transformer_v1_data(
             "smiles_variants": len(split["variants"]),
         }
     summary["train_test_shared_keys"] = len(overlap)
-    summary["final_train_shared_keys"] = len(splits["final_validation"]["raw_keys"] & train["raw_keys"])
-    summary["final_test_shared_keys"] = len(splits["final_validation"]["raw_keys"] & splits["test"]["raw_keys"])
+    final = splits.get("final_validation")
+    summary["final_train_shared_keys"] = None if final is None else len(final["raw_keys"] & train["raw_keys"])
+    summary["final_test_shared_keys"] = None if final is None else len(final["raw_keys"] & splits["test"]["raw_keys"])
     summary["issue_counts"] = dict(_v1_data_Counter(issue["issue_code"] for issue in issues))
     ready = not any(issue["action"] == "block_training" for issue in issues)
     prepared = {
@@ -1165,15 +1251,22 @@ def prepare_transformer_v1_data(
         "vocabulary_id": vocabulary["vocabulary_id"], "head_dimensions": dimensions,
         "adduct_to_id": adduct_to_id, "mode_to_id": {"positive": 1, "negative": 2},
         "max_peaks": max_peaks, "bit_frequencies": bit_frequencies,
-        "summary": summary, "df_issues": issue_frame, **splits,
+        "skip_audit": skip_audit,
+        "summary": summary, "df_issues": issue_frame, "final_validation": None, **splits,
         "source_signatures": {name: split["source_signature"] for name, split in splits.items()},
     }
     if verbose:
         print(f"Transformer v1 preparation: ready={ready}; max_peaks={max_peaks}; "
               f"training adduct categories={len(adduct_to_id)}.")
+        if skip_audit:
+            print("Full input audit disabled for all supplied splits: counts describe prepared, trusted spectra, "
+                  "not spectra that passed a full input audit.")
         print(pd.DataFrame([{"split": name, **summary[name]} for name in frames]).to_string(index=False))
-        print(f"Train/test shared keys: {len(overlap):,}; final/train: {summary['final_train_shared_keys']:,}; "
-              f"final/test: {summary['final_test_shared_keys']:,}. Final overlap is allowed.")
+        if final is None:
+            print(f"Train/test shared keys: {len(overlap):,}; final validation not provided (audit skipped).")
+        else:
+            print(f"Train/test shared keys: {len(overlap):,}; final/train: {summary['final_train_shared_keys']:,}; "
+                  f"final/test: {summary['final_test_shared_keys']:,}. Final overlap is allowed.")
         for code, count in sorted(summary["issue_counts"].items()):
             print(f"  {code}: {count:,} issue records")
     return prepared
@@ -1239,7 +1332,7 @@ def collate_transformer_v1_bags(split, bags, adduct_to_id, *, max_peaks=255):
     padding is zero with peak_mask=True. Real spectra are flattened across bags,
     and bag_index records their membership without duplicating spectra for
     padding. Targets expand only this batch, never the whole dataset. A bag may
-    contain only spectra belonging to one audited SMILES variant.
+    contain only spectra belonging to one prepared SMILES variant.
     """
     max_peaks = _v1_data_positive_integer(max_peaks, "max_peaks")
     bags = list(bags)
@@ -1675,9 +1768,13 @@ def validate_transformer_v1(
     Both are then averaged over SMILES within a key and over keys. Selection
     loss is their 50/50 mean. This function never fits vocabulary/categories,
     updates model parameters or writes files. Final-validation overlap is allowed.
+    Requesting final validation without a supplied final-validation table raises
+    ValueError; prepare the data again with that table before evaluating it.
     """
     if split not in ("train", "test", "final_validation"):
         raise ValueError("split must be train, test or final_validation.")
+    if split == "final_validation" and prepared.get("final_validation") is None:
+        raise ValueError("Final-validation data was not provided; supply df_final_validation when preparing data.")
     for name, value in (("batch_size", batch_size), ("max_views", max_views)):
         if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
             raise ValueError(f"{name} must be a positive integer.")
@@ -1853,8 +1950,27 @@ def load_transformer_v1(checkpoint_path, *, device=None):
     return model, saved
 
 
+def _v1_checkpoint_every(value):
+    """Accept False or a positive epoch interval, without treating True as one."""
+    if value is False:
+        return False
+    if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
+        raise ValueError("checkpoint_every must be False or a positive integer.")
+    return int(value)
+
+
 def _v1_training_config(**values):
-    integer_names = ("epochs", "batch_size", "eval_batch_size", "gradient_accumulation_steps", "patience", "validation_max_views", "checkpoint_every")
+    # Migrate checkpoints that stored archive enablement in a separate field.
+    legacy_archive_enabled = values.pop("save_epoch_checkpoints", True)
+    if not isinstance(legacy_archive_enabled, bool):
+        raise TypeError("Legacy save_epoch_checkpoints must be boolean.")
+    if not legacy_archive_enabled:
+        values["checkpoint_every"] = False
+    values["checkpoint_every"] = _v1_checkpoint_every(values["checkpoint_every"])
+    values.setdefault("run_final_validation", True)
+    if not isinstance(values["run_final_validation"], bool):
+        raise TypeError("run_final_validation must be boolean.")
+    integer_names = ("epochs", "batch_size", "eval_batch_size", "gradient_accumulation_steps", "patience", "validation_max_views")
     for name in integer_names:
         value = values[name]
         if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
@@ -1883,25 +1999,82 @@ def _v1_training_config(**values):
     return values
 
 
+_V1_UNSET = object()
+_V1_TRAINING_DEFAULTS = {
+    "epochs": 150, "batch_size": 2, "eval_batch_size": 2, "seed": 42,
+    "learning_rate": 1e-4, "weight_decay": 0.01, "warmup_epochs": 2,
+    "patience": 10, "min_delta": 0.0, "gradient_clip": 1.0, "amp": True,
+    "gradient_accumulation_steps": 16, "single_loss_weight": 0.5,
+    "fused_loss_weight": 0.5, "head_weights": None, "view_sizes": (1, 2, 4, 8),
+    "validation_max_views": 8, "checkpoint_every": 10, "run_final_validation": False,
+}
+
+
+def _v1_resolve_training(saved_training, supplied):
+    """Merge explicit overrides while preserving omitted checkpoint settings."""
+    original = _v1_training_config(**saved_training) if saved_training is not None else None
+    if original is not None and isinstance(saved_training.get("head_weights"), list):
+        stored_weights = np.asarray(saved_training["head_weights"], dtype=np.float64)
+        if math.isclose(float(stored_weights.sum()), 1.0, rel_tol=0, abs_tol=1e-12):
+            # Preserve serialized normalized weights exactly across repeated resumes.
+            original["head_weights"] = stored_weights.tolist()
+    values = dict(_V1_TRAINING_DEFAULTS if original is None else original)
+    for name, value in supplied.items():
+        if value is _V1_UNSET or (value is None and name in ("epochs", "eval_batch_size")):
+            continue
+        values[name] = value
+    if original is None and (supplied["eval_batch_size"] is None or supplied["eval_batch_size"] is _V1_UNSET):
+        values["eval_batch_size"] = values["batch_size"]
+    resolved = _v1_training_config(**values)
+    if original is not None and (
+        supplied["head_weights"] is _V1_UNSET
+        or np.allclose(resolved["head_weights"], original["head_weights"], rtol=1e-12, atol=0)
+    ):
+        resolved["head_weights"] = list(original["head_weights"])
+    changes = {} if original is None else {
+        name: {"before": original[name], "after": value}
+        for name, value in resolved.items() if value != original[name]
+    }
+    return resolved, original, changes
+
+
+def _v1_schedule_plan(training, n_keys):
+    """Describe the total warmup/cosine plan in optimizer updates."""
+    effective_batch = training["batch_size"] * training["gradient_accumulation_steps"]
+    updates = (n_keys + effective_batch - 1) // effective_batch
+    total = updates * training["epochs"]
+    warmup = min(round(training["warmup_epochs"] * updates), max(total - 1, 0))
+    return {"updates_per_epoch": updates, "total_steps": total, "warmup_steps": warmup}
+
+
 def fit_transformer_v1(
-    df_train, df_test, df_final_validation, save_dir, *, vocabulary=None,
-    epochs=None, batch_size=2, eval_batch_size=None, seed=42, device=None,
-    model_config=None, learning_rate=1e-4, weight_decay=0.01, warmup_epochs=2,
-    patience=10, min_delta=0.0, gradient_clip=1.0, amp=True,
-    gradient_accumulation_steps=16, single_loss_weight=0.5, fused_loss_weight=0.5,
-    head_weights=None, view_sizes=(1, 2, 4, 8), validation_max_views=8,
-    checkpoint_every=10, resume_from=None, show_progress=True, verbose=True,
+    df_train, df_test, df_final_validation=None, save_dir=None, *, vocabulary=None,
+    epochs=None, batch_size=_V1_UNSET, eval_batch_size=None, seed=_V1_UNSET, device=None,
+    model_config=None, learning_rate=_V1_UNSET, weight_decay=_V1_UNSET, warmup_epochs=_V1_UNSET,
+    patience=_V1_UNSET, min_delta=_V1_UNSET, gradient_clip=_V1_UNSET, amp=_V1_UNSET,
+    gradient_accumulation_steps=_V1_UNSET, single_loss_weight=_V1_UNSET, fused_loss_weight=_V1_UNSET,
+    head_weights=_V1_UNSET, view_sizes=_V1_UNSET, validation_max_views=_V1_UNSET,
+    checkpoint_every=_V1_UNSET, resume_from=None, show_progress=True, verbose=True,
+    skip_audit=False,
 ):
-    """Train the four-head model, restore the best epoch, then evaluate final once.
+    """Train the four-head model, restore the best epoch, optionally evaluate final.
 
     Parameters
     ----------
-    df_train, df_test, df_final_validation : pandas.DataFrame
+    df_train, df_test : pandas.DataFrame
         Cleaned spectra with cleaned_smiles, cleaned_inchikey14, four fingerprint
-        columns and measured inputs. Train/test keys must be disjoint; final
-        keys may overlap either. Vocabulary is taken from DataFrame attrs unless
+        columns and measured inputs. Train/test keys must be disjoint.
+        Vocabulary is taken from DataFrame attrs unless
         supplied explicitly. Call prepare_transformer_v1_data to inspect issues
         without starting training. Fatal audit errors raise TransformerV1InputError.
+    df_final_validation : pandas.DataFrame, False or None, default None
+        A DataFrame enables one final evaluation after restoring the best model;
+        its structure keys may overlap train/test. None, False or omission skips
+        final-data auditing, prediction and final_validation.json. Other types,
+        including True, are rejected. This call's input controls the behavior on
+        resume, independent of whether an earlier run used a final set.
+        Pass save_dir by keyword when omitting this DataFrame. Existing calls
+        with four positional arguments remain supported.
     save_dir : str or pathlib.Path
         Parent folder. Each call creates a unique run subfolder; prior runs and
         source DataFrames are never overwritten. best.pt and last.pt are replaced
@@ -1913,41 +2086,80 @@ def fit_transformer_v1(
         required. Saved manifests on all splits must agree when present.
     epochs : int or None, default None
         Total planned epochs, not additional resume epochs. None means 150 for
-        a new run, or the saved plan for a resumed run. Changing the saved plan
-        during resume is rejected to preserve the learning-rate schedule.
-    batch_size, eval_batch_size : int
+        a new run, or the saved plan for a resumed run. May change on resume,
+        but cannot be smaller than the checkpoint's completed epoch count.
+    batch_size, eval_batch_size : int, optional
         Number of structure bags per batch, not spectrum rows. Each training bag
         uses one uniformly selected SMILES from a uniformly sampled key and up
-        to one of view_sizes real spectra. eval_batch_size defaults to batch_size.
+        to one of view_sizes real spectra. For a new run, batch_size defaults
+        to 2 and eval_batch_size to the resolved batch_size. On resume, omitted
+        values inherit independently from the checkpoint; explicit values win.
     model_config : dict or None
         Architecture overrides; defaults implement the 1024-wide 16-layer model.
         Small configurations are supported for tests. The maximum peak count is
         255 by default. No old tools configuration is used.
-    gradient_accumulation_steps : int, default 16
+    gradient_accumulation_steps : int, optional
         Combine micro-batches, correctly weighting a shorter final micro-batch.
-        Default batch_size=2 gives up to 32 structure bags per optimizer update.
-    single_loss_weight, fused_loss_weight : float, default 0.5 each
+        New-run default 16 with batch_size=2 gives up to 32 structure bags per
+        optimizer update. Omitted values inherit on resume.
+    learning_rate, weight_decay, warmup_epochs : float, optional
+        New-run defaults are 1e-4, 0.01 and 2. Explicit resume overrides apply
+        after loading optimizer state, retaining its moment estimates. A changed
+        schedule is aligned to completed epochs under the new total plan;
+        learning_rate is the base rate, not necessarily the current scheduled rate.
+    seed, gradient_clip, amp : int, float, bool, optional
+        New-run defaults are 42, 1.0 and True. A changed seed starts a new RNG
+        sequence; otherwise checkpoint RNG state is restored.
+    single_loss_weight, fused_loss_weight : float, optional
         Training BCE weights. Each head is averaged over bits, each bag over its
         own spectra, and structure bags equally. No pos_weight or ranking loss.
-        Validation selection always uses 0.5*(single_bce+fused_bce).
-    head_weights : sequence/dict or None
+        Validation selection always uses 0.5*(single_bce+fused_bce). New runs
+        default to 0.5 each; omitted values inherit on resume.
+    head_weights : sequence/dict or None, optional
         Four nonnegative weights normalized to sum to one; None weights heads
-        equally. The same head weights are used for reporting and selection.
-    validation_max_views : int, default 8
+        equally. Omission inherits on resume; explicit None resets equal weights.
+        The same head weights are used for reporting and selection.
+    view_sizes : sequence of int, optional
+        Possible training bag sizes; new-run default (1, 2, 4, 8).
+    validation_max_views : int, optional
         Deterministic bags cover every accepted validation spectrum exactly once.
         Single metrics average spectra per SMILES; fused metrics average bags
-        per SMILES. Then average SMILES within keys and keys equally.
-    patience, min_delta : int, float
+        per SMILES. Then average SMILES within keys and keys equally. New-run
+        default 8. Changes to this or head_weights trigger re-evaluation of the
+        saved best and last weights under the new selection metric.
+    patience, min_delta : int, float, optional
         Stop after patience test evaluations without a strict improvement larger
-        than min_delta. Defaults 10 and 0. Restore best weights before final.
-    checkpoint_every : int, default 10
-        Save an independent full archive every this many completed epochs, in
-        addition to updating last.pt every epoch. Partial epochs are not saved.
+        than min_delta. New-run defaults 10 and 0. Training/early-stop setting
+        changes reset the non-improvement counter; best weights are retained.
+    checkpoint_every : int or False, optional
+        A positive integer saves an independent epoch_XXXX.pt archive every this
+        many completed epochs; False disables these periodic archives. For
+        example, 10 saves every 10 epochs and 20 every 20 epochs. True, zero,
+        negative values and non-integers are rejected.
+        last.pt is always updated every epoch and best.pt on improvement.
+        Partial epochs are not saved. New-run default 10; omitted values inherit
+        on resume and explicit values override the saved interval. Old checkpoint
+        configurations with a separate archive switch remain supported.
+    skip_audit : bool, default False
+        False runs the complete per-spectrum audit for train, test and any
+        supplied final-validation table. True prepares all supplied splits
+        without repeating that full audit. Schema,
+        vocabulary, structural consistency, grouping, frequencies and source
+        signatures are still needed; batching retains its validity checks.
+        This does not disable final evaluation when its DataFrame is supplied.
+        The current call's value applies, defaulting to False even on resume.
     resume_from : path or None
         Continue a full last.pt/epoch_XXXX.pt checkpoint from its next epoch.
-        Saved training hyperparameters are reused automatically; device and
-        display settings may change. Input content signatures, vocabulary and
-        model settings must match. A new run folder preserves the source run.
+        All explicit training parameters override saved settings; omitted values
+        inherit them. Final evaluation depends only on the current
+        df_final_validation argument. Train/test content and row order, vocabulary and model
+        architecture must match. Final data is checked only when enabled, against
+        any remembered final signature. A new run folder preserves the source run.
+        Unchanged schedules restore scheduler state exactly. Changing total
+        epochs, updates per epoch or warmup rebuilds the same warmup/cosine plan
+        at completed_epochs * new_updates_per_epoch, so current LR may change.
+        global_step remains the actual historical update count. Configuration
+        changes and the schedule plan are saved with each run/checkpoint.
         Exact numerical continuation additionally requires compatible hardware
         and deterministic kernels. Final validation is not evaluated per epoch.
         Use last.pt or an epoch archive for resume: a best.pt inherited from an
@@ -1957,28 +2169,28 @@ def fit_transformer_v1(
     -------
     result : dict
         model (best weights, eval mode), df_history, df_issues, best_epoch,
-        best_val_loss, final_validation metrics, run_dir, paths, summary,
-        training_config and model_config. No all-data dense target array is made.
+        best_val_loss, final_validation metrics (None if disabled), run_dir, paths, summary,
+        training_config, model_config, resume_changes and scheduler_plan. No
+        all-data dense target array is made. selection_revision in history marks
+        a changed validation scoring definition; earlier scores use old settings.
         CUDA AMP prefers bfloat16 when available; CPU remains float32. Fourier
         calculations retain high precision before neural projections.
     """
     if not isinstance(show_progress, bool) or not isinstance(verbose, bool):
         raise TypeError("show_progress and verbose must be boolean.")
+    if not isinstance(skip_audit, bool):
+        raise TypeError("skip_audit must be boolean.")
+    if df_final_validation is None or df_final_validation is False:
+        run_final_validation = False
+    elif isinstance(df_final_validation, pd.DataFrame):
+        run_final_validation = True
+    else:
+        raise TypeError("df_final_validation must be a pandas DataFrame, False or None.")
+    if save_dir is None:
+        raise ValueError("save_dir is required; pass it by keyword when omitting df_final_validation.")
     destination = _v1_device(device)
     saved = _v1_load_checkpoint(resume_from) if resume_from is not None else None
-    if saved is None:
-        training = _v1_training_config(
-            epochs=150 if epochs is None else epochs, batch_size=batch_size,
-            eval_batch_size=batch_size if eval_batch_size is None else eval_batch_size,
-            seed=seed, learning_rate=learning_rate, weight_decay=weight_decay,
-            warmup_epochs=warmup_epochs, patience=patience, min_delta=min_delta,
-            gradient_clip=gradient_clip, amp=amp, gradient_accumulation_steps=gradient_accumulation_steps,
-            single_loss_weight=single_loss_weight, fused_loss_weight=fused_loss_weight,
-            head_weights=head_weights, view_sizes=view_sizes, validation_max_views=validation_max_views,
-            checkpoint_every=checkpoint_every,
-        )
-        architecture = _validated_model_config(model_config)
-    else:
+    if saved is not None:
         required_resume = {
             "optimizer_state", "scheduler_state", "scaler_state", "rng_state",
             "best_model_state", "global_step", "bad_epochs", "best_epoch",
@@ -1986,9 +2198,24 @@ def fit_transformer_v1(
         }
         if not required_resume.issubset(saved):
             raise ValueError("Checkpoint is inference-only or incomplete; resume from a full last.pt or epoch_XXXX.pt archive.")
-        training = _v1_training_config(**saved["training_config"])
-        if epochs is not None and (isinstance(epochs, bool) or epochs != training["epochs"]):
-            raise ValueError("Resume epochs must equal the original total plan; omit epochs to reuse it.")
+    training, previous_training, resume_changes = _v1_resolve_training(
+        None if saved is None else saved["training_config"], {
+            "epochs": epochs, "batch_size": batch_size, "eval_batch_size": eval_batch_size,
+            "seed": seed, "learning_rate": learning_rate, "weight_decay": weight_decay,
+            "warmup_epochs": warmup_epochs, "patience": patience, "min_delta": min_delta,
+            "gradient_clip": gradient_clip, "amp": amp,
+            "gradient_accumulation_steps": gradient_accumulation_steps,
+            "single_loss_weight": single_loss_weight, "fused_loss_weight": fused_loss_weight,
+            "head_weights": head_weights, "view_sizes": view_sizes,
+            "validation_max_views": validation_max_views, "checkpoint_every": checkpoint_every,
+            "run_final_validation": run_final_validation,
+        },
+    )
+    if saved is None:
+        architecture = _validated_model_config(model_config)
+    else:
+        if training["epochs"] < int(saved["epoch"]):
+            raise ValueError("epochs is the total plan and cannot be smaller than the completed checkpoint epoch.")
         architecture = _validated_model_config(saved["model_config"])
         if model_config is not None and _validated_model_config(model_config) != architecture:
             raise ValueError("Resume model_config differs from the saved architecture.")
@@ -1996,16 +2223,31 @@ def fit_transformer_v1(
             vocabulary = saved["vocabulary"]
 
     prepared = prepare_transformer_v1_data(
-        df_train, df_test, df_final_validation, vocabulary=vocabulary,
+        df_train, df_test, df_final_validation if training["run_final_validation"] else None,
+        vocabulary=vocabulary, skip_audit=skip_audit,
         max_peaks=architecture["max_peaks"], show_progress=show_progress, verbose=verbose,
     )
     if not prepared["ready"]:
         raise TransformerV1InputError(prepared)
+    source_signatures = dict(prepared["source_signatures"])
     if saved is not None:
         if prepared["vocabulary"] != saved["vocabulary"] or prepared["adduct_to_id"] != saved["adduct_to_id"]:
             raise ValueError("Resume vocabulary or training adduct categories changed.")
-        if prepared["source_signatures"] != saved.get("source_signatures"):
-            raise ValueError("Resume DataFrames changed in content/order; use the same input data.")
+        old_signatures = saved["source_signatures"]
+        for name in ("train", "test"):
+            if source_signatures[name] != old_signatures.get(name):
+                raise ValueError(f"Resume {name} DataFrame changed in content/order; use the same input data.")
+        old_final_signature = old_signatures.get("final_validation")
+        if old_final_signature is not None:
+            if training["run_final_validation"] and source_signatures["final_validation"] != old_final_signature:
+                raise ValueError("Resume final_validation DataFrame changed in content/order.")
+            # Remember an earlier final set without loading it while disabled.
+            source_signatures["final_validation"] = old_final_signature
+
+    scheduler_plan = _v1_schedule_plan(training, len(prepared["train"]["by_key"]))
+    previous_plan = None if saved is None else _v1_schedule_plan(
+        previous_training, len(prepared["train"]["by_key"]))
+    schedule_replanned = saved is not None and scheduler_plan != previous_plan
 
     random.seed(training["seed"])
     np.random.seed(training["seed"] % (2**32))
@@ -2015,9 +2257,8 @@ def fit_transformer_v1(
     model = FourHeadSpectrumTransformer(prepared["vocabulary"], prepared["adduct_to_id"], model_config=architecture).to(destination)
     model.initialize_output_bias(prepared["bit_frequencies"])
     optimizer = torch.optim.AdamW(model.parameters(), lr=training["learning_rate"], weight_decay=training["weight_decay"])
-    updates_per_epoch = math.ceil(math.ceil(len(prepared["train"]["by_key"]) / training["batch_size"]) / training["gradient_accumulation_steps"])
-    total_steps = updates_per_epoch * training["epochs"]
-    warmup_steps = min(round(training["warmup_epochs"] * updates_per_epoch), max(total_steps - 1, 0))
+    total_steps = scheduler_plan["total_steps"]
+    warmup_steps = scheduler_plan["warmup_steps"]
 
     def lr_multiplier(step):
         if step < warmup_steps:
@@ -2031,10 +2272,28 @@ def fit_transformer_v1(
     start_epoch, global_step, bad_epochs = 1, 0, 0
     best_epoch, best_val_loss, best_state = 0, math.inf, None
     history = []
+    selection_revision = 0
+    resume_baseline = None
     if saved is not None:
         model.load_state_dict(saved["model_state"], strict=True)
         optimizer.load_state_dict(saved["optimizer_state"])
-        scheduler.load_state_dict(saved["scheduler_state"])
+        scheduler_state = deepcopy(saved["scheduler_state"])
+        if schedule_replanned:
+            scheduler_state["last_epoch"] = int(saved["epoch"]) * scheduler_plan["updates_per_epoch"]
+            scheduler_state["_step_count"] = scheduler_state["last_epoch"] + 1
+        if schedule_replanned or "learning_rate" in resume_changes:
+            scheduler_state["base_lrs"] = [training["learning_rate"] for _ in optimizer.param_groups]
+            scheduler_state["_last_lr"] = [
+                base * lr_multiplier(scheduler_state["last_epoch"])
+                for base in scheduler_state["base_lrs"]
+            ]
+        scheduler.load_state_dict(scheduler_state)
+        # Loading AdamW state also restores old group settings; apply overrides last.
+        for index, group in enumerate(optimizer.param_groups):
+            group["weight_decay"] = training["weight_decay"]
+            if schedule_replanned or "learning_rate" in resume_changes:
+                group["initial_lr"] = scheduler.base_lrs[index]
+                group["lr"] = scheduler.get_last_lr()[index]
         if use_scaler and saved["scaler_state"]:
             scaler.load_state_dict(saved["scaler_state"])
         start_epoch = int(saved["epoch"]) + 1
@@ -2042,7 +2301,50 @@ def fit_transformer_v1(
         best_epoch, best_val_loss = int(saved["best_epoch"]), float(saved["best_val_loss"])
         best_state = saved["best_model_state"]
         history = list(saved["history"])
-        _v1_restore_rng(saved["rng_state"])
+        selection_revision = int(saved.get("selection_revision", 0))
+        for row in history:
+            row.setdefault("selection_revision", 0)
+        if "seed" not in resume_changes:
+            _v1_restore_rng(saved["rng_state"])
+        else:
+            # Model initialization consumed randomness; start the requested sequence now.
+            random.seed(training["seed"])
+            np.random.seed(training["seed"] % (2**32))
+            torch.manual_seed(training["seed"])
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(training["seed"])
+        if set(resume_changes).difference({"checkpoint_every", "run_final_validation", "eval_batch_size"}):
+            bad_epochs = 0
+        if {"head_weights", "validation_max_views"}.intersection(resume_changes):
+            # Compare both saved candidates under the new metric, not old loss values.
+            validate_options = dict(split="test", batch_size=training["eval_batch_size"],
+                                    max_views=training["validation_max_views"], amp=training["amp"],
+                                    head_weights=training["head_weights"], show_progress=show_progress)
+            last_score = float(validate_transformer_v1(model, prepared, **validate_options)["loss"])
+            model.load_state_dict(best_state, strict=True)
+            best_score = float(validate_transformer_v1(model, prepared, **validate_options)["loss"])
+            if not math.isfinite(last_score) or not math.isfinite(best_score):
+                raise FloatingPointError("Resume selection baseline is nonfinite.")
+            if last_score < best_score:
+                best_state = {name: value.detach().cpu().clone() for name, value in saved["model_state"].items()}
+                best_epoch, best_val_loss = int(saved["epoch"]), last_score
+            else:
+                best_val_loss = best_score
+            model.load_state_dict(saved["model_state"], strict=True)
+            selection_revision += 1
+            bad_epochs = 0
+            resume_baseline = {"last_loss": last_score, "best_loss": best_score,
+                               "selected_epoch": best_epoch, "selected_loss": best_val_loss}
+        # Remove the old train/test-only audit flag from resumed checkpoints.
+        saved.pop("audit_train_test", None)
+        # Persist effective settings/states even if no further epoch is requested.
+        saved.update(training_config=training, source_signatures=source_signatures,
+                     scheduler_plan=scheduler_plan, scheduler_state=scheduler.state_dict(),
+                     optimizer_state=optimizer.state_dict(), scaler_state=scaler.state_dict(),
+                     rng_state=_v1_rng_state(), bad_epochs=bad_epochs, best_epoch=best_epoch,
+                     best_val_loss=best_val_loss, best_model_state=best_state,
+                     selection_revision=selection_revision, resume_changes=resume_changes,
+                     resume_baseline=resume_baseline, skip_audit=skip_audit)
 
     run_dir = Path(save_dir).expanduser().resolve() / ("run_" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:10])
     run_dir.mkdir(parents=True, exist_ok=False)
@@ -2050,10 +2352,15 @@ def fit_transformer_v1(
         "best": "best.pt", "last": "last.pt", "config": "config.json", "vocabulary": "vocabulary.json",
         "history": "history.csv", "issues": "issues.csv", "final_validation": "final_validation.json",
     }.items()}
+    if not training["run_final_validation"]:
+        paths["final_validation"] = None
     metadata = {
         "module": "transformer_v1", "model_config": architecture, "training_config": training,
         "vocabulary_id": prepared["vocabulary"]["vocabulary_id"], "adduct_to_id": prepared["adduct_to_id"],
-        "source_signatures": prepared["source_signatures"], "summary": prepared["summary"],
+        "source_signatures": source_signatures, "summary": prepared["summary"],
+        "resume_changes": resume_changes, "scheduler_plan": scheduler_plan,
+        "schedule_replanned": schedule_replanned, "selection_revision": selection_revision,
+        "resume_baseline": resume_baseline, "skip_audit": skip_audit,
         "resume_from": str(Path(resume_from).resolve()) if resume_from is not None else None,
         "device": str(destination), "torch_version": str(torch.__version__),
         "selection_metric": "0.5 * (structure_macro_single_bce + structure_macro_fused_bce)",
@@ -2075,7 +2382,18 @@ def fit_transformer_v1(
     if verbose:
         print(f"Training device: {destination}; save folder: {run_dir}")
         print(f"Structure bags/batch: {training['batch_size']}; accumulation: {training['gradient_accumulation_steps']}; "
-              "loss: single BCE + fused BCE; final validation runs once after restoring best.")
+              f"evaluation batch: {training['eval_batch_size']}; loss: single BCE + fused BCE.")
+        if resume_changes:
+            print(f"Resume overrides: {resume_changes}")
+        if schedule_replanned:
+            print(f"Learning-rate schedule realigned after {start_epoch - 1} completed epochs; "
+                  f"updates/epoch={scheduler_plan['updates_per_epoch']}; current lr={optimizer.param_groups[0]['lr']:.6g}.")
+        if resume_baseline is not None:
+            print(f"Validation selection revision {selection_revision}; refreshed baseline: {resume_baseline}")
+        final_status = "once after restoring best" if training["run_final_validation"] else "disabled"
+        archive_status = f"every {training['checkpoint_every']} epochs" if training["checkpoint_every"] is not False else "disabled"
+        print(f"Final validation: {final_status}; epoch archives: {archive_status}; "
+              "best.pt and last.pt saving remains enabled.")
     stopped_early = bad_epochs >= training["patience"]
     last_epoch = start_epoch - 1
     for epoch in range(start_epoch, training["epochs"] + 1):
@@ -2102,6 +2420,7 @@ def fit_transformer_v1(
         stopped_early = bad_epochs >= training["patience"]
         row = {
             "epoch": epoch, "global_step": global_step, "learning_rate": float(optimizer.param_groups[0]["lr"]),
+            "selection_revision": selection_revision,
             "train_loss": train_metrics["training_loss"], "train_single_bce": train_metrics["single_bce"],
             "train_fused_bce": train_metrics["fused_bce"], "val_loss": score,
             "val_single_bce": val_metrics["single_bce"], "val_fused_bce": val_metrics["fused_bce"],
@@ -2124,12 +2443,15 @@ def fit_transformer_v1(
             "best_model_state": best_state, "best_epoch": best_epoch, "best_val_loss": best_val_loss,
             "bad_epochs": bad_epochs, "history": history, "model_config": architecture,
             "training_config": training, "vocabulary": prepared["vocabulary"],
-            "adduct_to_id": prepared["adduct_to_id"], "source_signatures": prepared["source_signatures"],
+            "adduct_to_id": prepared["adduct_to_id"], "source_signatures": source_signatures,
+            "scheduler_plan": scheduler_plan, "selection_revision": selection_revision,
+            "resume_changes": resume_changes, "resume_baseline": resume_baseline,
+            "skip_audit": skip_audit,
         }
         if improved:
             _v1_atomic_torch_save(payload, paths["best"])
         _v1_atomic_torch_save(payload, paths["last"])
-        if epoch % training["checkpoint_every"] == 0:
+        if training["checkpoint_every"] is not False and epoch % training["checkpoint_every"] == 0:
             _v1_atomic_torch_save(payload, run_dir / f"epoch_{epoch:04d}.pt")
         _v1_atomic_csv(pd.DataFrame(history), paths["history"])
         del payload
@@ -2142,22 +2464,28 @@ def fit_transformer_v1(
         raise RuntimeError("No completed epoch is available to select a best model.")
     model.load_state_dict(best_state, strict=True)
     model.eval()
-    final_metrics = validate_transformer_v1(
-        model, prepared, split="final_validation", batch_size=training["eval_batch_size"],
-        max_views=training["validation_max_views"], amp=training["amp"],
-        head_weights=training["head_weights"], show_progress=show_progress,
-    )
-    _v1_atomic_json({"best_epoch": best_epoch, "best_val_loss": best_val_loss,
-                     "metrics": final_metrics, "evaluations_this_run": 1}, paths["final_validation"])
+    final_metrics = None
+    if training["run_final_validation"]:
+        final_metrics = validate_transformer_v1(
+            model, prepared, split="final_validation", batch_size=training["eval_batch_size"],
+            max_views=training["validation_max_views"], amp=training["amp"],
+            head_weights=training["head_weights"], show_progress=show_progress,
+        )
+        _v1_atomic_json({"best_epoch": best_epoch, "best_val_loss": best_val_loss,
+                         "metrics": final_metrics, "evaluations_this_run": 1}, paths["final_validation"])
     if verbose:
+        final_status = f"final mean BCE {final_metrics['loss']:.6f}" if final_metrics is not None else "final validation skipped"
         print(f"Best epoch {best_epoch}; test mean BCE {best_val_loss:.6f}; "
-              f"final mean BCE {final_metrics['loss']:.6f}; stopped early: {stopped_early}.")
+              f"{final_status}; stopped early: {stopped_early}.")
     return {
         "model": model, "df_history": pd.DataFrame(history), "df_issues": prepared["df_issues"],
         "run_dir": str(run_dir), "paths": paths, "best_epoch": best_epoch,
         "best_val_loss": best_val_loss, "last_epoch": last_epoch, "stopped_early": stopped_early,
         "final_validation": final_metrics, "summary": prepared["summary"],
         "training_config": training, "model_config": architecture,
+        "resume_changes": resume_changes, "scheduler_plan": scheduler_plan,
+        "selection_revision": selection_revision, "resume_baseline": resume_baseline,
+        "skip_audit": skip_audit,
         "vocabulary": prepared["vocabulary"], "adduct_to_id": prepared["adduct_to_id"],
     }
 
